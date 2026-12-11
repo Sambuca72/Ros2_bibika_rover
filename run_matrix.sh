@@ -4,7 +4,18 @@ set -euo pipefail
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 workspace=${AUTORACE_WORKSPACE:-"$HOME/autorace_ws"}
 runner=${AUTORACE_RUNNER:-"$project/run_environment.sh"}
-output=${1:-"$workspace/runtime/matrix-$(date +%Y%m%d-%H%M%S)"}
+output="$workspace/runtime/matrix-$(date +%Y%m%d-%H%M%S)"
+if (( $# )) && [[ $1 != -- ]]; then
+    output=$1
+    shift
+fi
+if (( $# )); then
+    if [[ $1 != -- ]]; then
+        echo "Usage: $0 [output-directory] [-- DRIVER_ARGS...]" >&2
+        exit 2
+    fi
+    shift
+fi
 mkdir -p "$output" "$workspace/runtime"
 exec 8>"$workspace/runtime/autorace-matrix.lock"
 if ! flock -n 8; then
@@ -61,7 +72,7 @@ for first in left right; do
         fi
 
         echo "Running first block $first, occupied bay $occupied (seed $seed)"
-        AUTORACE_RUNNER="$runner" "$project/run_trial.sh" "$first" "$occupied" "$stem.json" "$seed" &
+        AUTORACE_RUNNER="$runner" "$project/run_trial.sh" "$first" "$occupied" "$stem.json" "$seed" -- "$@" &
         trial_pid=$!
         wait "$trial_pid"
         trial_pid=

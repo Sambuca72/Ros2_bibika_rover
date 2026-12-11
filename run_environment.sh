@@ -23,4 +23,8 @@ export GZ_IP=${GZ_IP:-127.0.0.1}
 if (( $# == 0 )); then
     set -- ros2 launch robot_bringup autorace_2026.launch.py rviz:=false
 fi
+if [[ ${AUTORACE_HEADLESS:-0} == 1 && ${1:-} == ros2 && ${2:-} == launch &&
+      ${3:-} == robot_bringup && ${4:-} == autorace_2026.launch.py ]]; then
+    set -- "$@" 'gz_args:=-r -s --headless-rendering autorace_2026.sdf'
+fi
 exec "$@"

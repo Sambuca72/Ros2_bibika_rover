@@ -138,6 +138,10 @@ class Gazebo:
         if not self.node.subscribe(Pose_V, f"{WORLD_TOPIC}/dynamic_pose/info", self.receive):
             raise RuntimeError("Could not subscribe to Gazebo world poses")
 
+    def close(self):
+        # Transport must stop invoking Python callbacks before interpreter shutdown.
+        self.node.unsubscribe(f"{WORLD_TOPIC}/dynamic_pose/info")
+
     def receive(self, message):
         stamp = message.header.stamp
         time_s = stamp.sec + stamp.nsec / 1e9
@@ -383,9 +387,11 @@ def find_track_meshes():
 
 
 def run(args):
-    trial = Trial(Gazebo(), TrackSurface(args.track_mesh_dir or find_track_meshes()), args.first, args.occupied, args.seed)
+    surface = TrackSurface(args.track_mesh_dir or find_track_meshes())
     args.output.parent.mkdir(exist_ok=True, parents=True)
     output = args.output
+    gazebo = Gazebo()
+    trial = Trial(gazebo, surface, args.first, args.occupied, args.seed)
     try:
         ready = trial.prepare()
         rng = random.Random(args.seed)
@@ -430,6 +436,7 @@ def run(args):
         trial.fatal = "error"
         raise
     finally:
+        gazebo.close()
         result = trial.score()
         output.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2), flush=True)

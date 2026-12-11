@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 3 || $# > 5 )); then
-    echo "Usage: $0 first-block occupied-bay output.json [seed] [time-limit]" >&2
+usage() {
+    echo "Usage: $0 first-block occupied-bay output.json [seed] [time-limit] [-- DRIVER_ARGS...]" >&2
     exit 2
+}
+(( $# >= 3 )) || usage
+first=$1
+occupied=$2
+requested_output=$3
+shift 3
+seed=2026
+limit=240
+if (( $# )) && [[ $1 != -- ]]; then seed=${1:-2026}; shift; fi
+if (( $# )) && [[ $1 != -- ]]; then limit=${1:-240}; shift; fi
+if (( $# )); then
+    [[ $1 == -- ]] || usage
+    shift
 fi
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 workspace=${AUTORACE_WORKSPACE:-"$HOME/autorace_ws"}
@@ -15,7 +28,7 @@ if ! flock -n 9; then
     echo "Another AutoRace trial is using this simulator." >&2
     exit 1
 fi
-output=$(realpath -m -- "$3")
+output=$(realpath -m -- "$requested_output")
 mkdir -p "$(dirname -- "$output")"
 trial_dir=$(mktemp -d "$workspace/runtime/trial.XXXXXX")
 referee_pid=
@@ -38,8 +51,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 export PYTHONDONTWRITEBYTECODE=1
 
-setsid "$runner" python3 "$project/autorace_referee.py" --first "$1" --occupied "$2" \
-    --seed "${4:-2026}" --limit "${5:-240}" --output "$output" \
+setsid "$runner" python3 "$project/autorace_referee.py" --first "$first" --occupied "$occupied" \
+    --seed "$seed" --limit "$limit" --output "$output" \
     --ready-file "$trial_dir/ready" --start-file "$trial_dir/start" \
     > "${output%.json}.referee.log" 2>&1 &
 referee_pid=$!
@@ -57,7 +70,7 @@ if [[ ! -e "$trial_dir/ready" ]]; then
     exit 1
 fi
 
-setsid "$runner" python3 "$project/autorace_driver.py" --ready-file "$trial_dir/driver-ready" \
+setsid "$runner" python3 "$project/autorace_driver.py" --ready-file "$trial_dir/driver-ready" "$@" \
     > "${output%.json}.driver.log" 2>&1 &
 driver_pid=$!
 for (( attempt = 0; attempt < 100; attempt++ )); do

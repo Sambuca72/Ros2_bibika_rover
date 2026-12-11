@@ -13,7 +13,9 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image, Imu, LaserScan
 
+from autorace_profile import configure, green_light, obstacle_in_corridor
 from autorace_route import START, smooth_waypoints, track_segments
+from robocar_preflight import check_image, check_odom, check_scan
 
 
 def wrap(angle):
@@ -35,7 +37,7 @@ class PathFollower:
         self.distance = np.r_[0.0, np.cumsum(self.length)]
         self.progress = 0.0
 
-    def follow(self, x, y, yaw, limit, reverse=False):
+    def follow(self, x, y, yaw, limit, speed_limit, turn_limit, reverse=False):
         position = np.array([x, y])
         start = max(0, np.searchsorted(self.distance, self.progress - 0.12) - 1)
         end = min(len(self.delta), np.searchsorted(self.distance, self.progress + 0.45))
@@ -56,24 +58,34 @@ class PathFollower:
         angle = math.atan2(target[1] - y, target[0] - x)
         error = wrap(angle - yaw - (math.pi if reverse else 0.0))
         if abs(error) > 0.8:
-            return 0.0, float(np.clip(2.2 * error, -1.05, 1.05)), False
+            pivot_limit = min(1.05, turn_limit)
+            return 0.0, float(np.clip(2.2 * error, -pivot_limit, pivot_limit)), False
         speed = min(limit, max(0.075, 1.8 * final_distance) if remaining < 0.22 else limit)
         curvature = 2.0 * math.sin(error) / max(0.085, math.dist(target, position))
-        speed = min(speed, 1.04 / max(1.0, abs(curvature)))
-        turn = float(np.clip(speed * curvature, -1.13, 1.13))
+        turn_limit = min(1.13, turn_limit)
+        speed = min(speed, speed_limit, min(1.04, turn_limit) / max(1.0, abs(curvature)))
+        turn = float(np.clip(speed * curvature, -turn_limit, turn_limit))
         return (-speed if reverse else speed), turn, False
 
 
 class Driver(Node):
-    def __init__(self, ready_file=None):
+    def __init__(self, profile, ready_file=None):
         super().__init__('autorace_driver')
+        if profile.real and self.resolve_topic_name(profile.cmd_topic) != profile.cmd_topic:
+            self.destroy_node()
+            raise ValueError('robocar output remapping is unsupported; use --cmd-topic')
+        self.profile = profile
         self.ready_file = ready_file
         self.odom = None
+        self.odom_origin = None
         self.previous_odometry = None
         self.imu_origin = None
         self.imu_yaw = None
         self.scan = None
         self.last_image = None
+        self.input_stamps = {}
+        self.scan_arrived = -math.inf
+        self.fault = None
         self.green_streak = 0
         self.gate_streak = 0
         self.gate_closed_seen = False
@@ -88,12 +100,26 @@ class Driver(Node):
         self.occupied_bay = 'left'
 
         # Steady time keeps the command watchdog fed even while simulation time is paused.
-        self.publisher = self.create_publisher(TwistStamped, '/cmd_vel', 10)
+        self.publisher = self.create_publisher(TwistStamped, profile.cmd_topic, 10)
         self.create_subscription(Odometry, '/odom', self.receive_odom, qos_profile_sensor_data)
         self.create_subscription(Image, '/camera/image_raw', self.receive_image, qos_profile_sensor_data)
-        self.create_subscription(Imu, '/imu', self.receive_imu, qos_profile_sensor_data)
+        if not profile.real:
+            self.create_subscription(Imu, '/imu', self.receive_imu, qos_profile_sensor_data)
         self.create_subscription(LaserScan, '/scan', self.receive_scan, qos_profile_sensor_data)
         self.create_timer(0.04, self.control)
+        self.get_logger().info(f'{profile.platform}/{profile.pace}: output {profile.cmd_topic}, '
+                               f'limits {profile.speed_limit:.2f} m/s, {profile.turn_limit:.2f} rad/s')
+
+    def accept_stamp(self, source, msg, limit):
+        if not self.profile.real:
+            return True
+        stamp = msg.header.stamp
+        ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - ns) * 1e-9
+        if ns <= self.input_stamps.get(source, 0) or not -0.05 <= age <= limit:
+            return False
+        self.input_stamps[source] = ns
+        return True
 
     def receive_imu(self, msg):
         yaw = yaw_of(msg.orientation)
@@ -103,10 +129,25 @@ class Driver(Node):
         self.imu_arrived = time.monotonic()
 
     def receive_odom(self, msg):
+        if self.profile.real and check_odom(msg):
+            return
+        point = msg.pose.pose.position
+        orientation = msg.pose.pose.orientation
+        if not self.accept_stamp('/odom', msg, 0.50):
+            return
         self.odom = msg
         self.odom_arrived = time.monotonic()
-        point = msg.pose.pose.position
-        wheel_yaw = yaw_of(msg.pose.pose.orientation)
+        wheel_yaw = yaw_of(orientation)
+        if self.profile.real:
+            if self.odom_origin is None:
+                self.odom_origin = point.x, point.y, wheel_yaw
+            x0, y0, yaw0 = self.odom_origin
+            c, s = math.cos(START[2] - yaw0), math.sin(START[2] - yaw0)
+            dx = self.profile.odom_scale * (point.x - x0)
+            dy = self.profile.odom_scale * (point.y - y0)
+            self.pose = (START[0] + c*dx - s*dy, START[1] + s*dx + c*dy,
+                         wrap(START[2] + wheel_yaw - yaw0))
+            return
         if self.imu_yaw is None:
             return
         if self.previous_odometry is not None:
@@ -120,21 +161,21 @@ class Driver(Node):
         self.previous_odometry = point.x, point.y, wheel_yaw
 
     def receive_image(self, msg):
-        if msg.encoding not in ('rgb8', 'bgr8') or msg.width != 640 or msg.height != 480:
+        green = None if self.profile.real and check_image(msg) else green_light(
+            msg, self.profile.light_roi, self.profile.green_thresholds)
+        if green is None or not self.accept_stamp('camera', msg, 0.40):
+            self.green_streak = 0
             return
         self.last_image = time.monotonic()
-        if self.stage != 'start':
-            return
-        pixels = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)
-        light = pixels[:, :msg.width * 3].reshape(msg.height, msg.width, 3)[174:199, 191:211]
-        if msg.encoding == 'bgr8':
-            light = light[:, :, ::-1]
-        r, g, b = light.astype(np.int16).transpose(2, 0, 1)
-        green = np.count_nonzero((g > 175) & (g - r > 65) & (g - b > 35))
-        self.green_streak = self.green_streak + 1 if green >= 5 else 0
+        if self.stage == 'start':
+            self.green_streak = self.green_streak + 1 if green else 0
 
     def receive_scan(self, msg):
-        previous_arrival = getattr(self, 'scan_arrived', -math.inf)
+        if self.profile.real and check_scan(msg):
+            return
+        if not self.accept_stamp('/scan', msg, 0.50):
+            return
+        previous_arrival = self.scan_arrived
         self.scan = msg
         self.scan_arrived = time.monotonic()
         if self.stage != 'wait_gate':
@@ -156,12 +197,13 @@ class Driver(Node):
     def rays_clear_flag(self, msg, flag):
         """Require observed rays along the old flag position to extend beyond it."""
         x, y, yaw = self.pose
-        laser_x = x - 0.13 * math.cos(yaw)
-        laser_y = y - 0.13 * math.sin(yaw)
+        offset_x, offset_y, angle_offset = self.profile.laser_pose
+        laser_x = x + offset_x * math.cos(yaw) - offset_y * math.sin(yaw)
+        laser_y = y + offset_x * math.sin(yaw) + offset_y * math.cos(yaw)
         ranges = np.asarray(msg.ranges)
         if np.count_nonzero(np.isfinite(ranges)) < 3 or msg.angle_increment <= 0:
             return False
-        angles = msg.angle_min + np.arange(ranges.size) * msg.angle_increment + yaw + math.pi
+        angles = msg.angle_min + np.arange(ranges.size) * msg.angle_increment + yaw + angle_offset
         toward_gate = np.cos(angles) < -0.2
         distance = (flag[0] - laser_x) / np.cos(angles[toward_gate])
         crossing_y = laser_y + distance * np.sin(angles[toward_gate])
@@ -175,19 +217,30 @@ class Driver(Node):
         x, y, yaw = self.pose
         ranges = np.asarray(msg.ranges)
         valid = np.isfinite(ranges) & (ranges >= msg.range_min) & (ranges <= msg.range_max)
-        angles = msg.angle_min + np.flatnonzero(valid) * msg.angle_increment + yaw + math.pi
-        px = x - 0.13 * math.cos(yaw) + ranges[valid] * np.cos(angles)
-        py = y - 0.13 * math.sin(yaw) + ranges[valid] * np.sin(angles)
+        offset_x, offset_y, angle_offset = self.profile.laser_pose
+        angles = msg.angle_min + np.flatnonzero(valid) * msg.angle_increment + yaw + angle_offset
+        px = x + offset_x * math.cos(yaw) - offset_y * math.sin(yaw) + ranges[valid] * np.cos(angles)
+        py = y + offset_x * math.sin(yaw) + offset_y * math.cos(yaw) + ranges[valid] * np.sin(angles)
         return np.count_nonzero((abs(px - center[0]) <= half_size[0]) &
                                 (abs(py - center[1]) <= half_size[1]))
 
     def drive(self, speed=0.0, yaw_rate=0.0):
+        if (self.profile.real and (speed or yaw_rate) and self.scan is not None
+                and obstacle_in_corridor(self.scan, self.profile.laser_pose, speed, yaw_rate)):
+            self.stop('obstacle inside the active motion corridor')
+            return
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'base_link'
         msg.twist.linear.x = float(speed)
         msg.twist.angular.z = float(yaw_rate)
         self.publisher.publish(msg)
+
+    def stop(self, reason):
+        if self.fault is None:
+            self.fault = reason
+            self.get_logger().error(f'Protective stop: {reason}. Restart after inspection.')
+        self.drive()
 
     def change_stage(self, stage, now, segment=None):
         self.stage = stage
@@ -229,8 +282,25 @@ class Driver(Node):
 
     def control(self):
         wall_time = time.monotonic()
-        if (self.odom is None or self.imu_yaw is None
-                or wall_time - min(self.odom_arrived, self.imu_arrived) > 0.75):
+        if self.profile.real:
+            if self.fault:
+                self.drive()
+                return
+            times = (('/odom', getattr(self, 'odom_arrived', -math.inf), 0.5),
+                     ('/scan', self.scan_arrived, 0.5),
+                     ('camera', self.last_image if self.last_image is not None else -math.inf, 0.4))
+            now_ns = self.get_clock().now().nanoseconds
+            stale = [name for name, arrival, limit in times
+                     if wall_time - arrival > limit
+                     or not -0.05 <= (now_ns - self.input_stamps.get(name, 0)) * 1e-9 <= limit]
+            if stale:
+                if self.stage != 'start':
+                    self.stop('stale data: ' + ', '.join(stale))
+                else:
+                    self.green_streak = 0
+                return
+        elif (self.odom is None or self.imu_yaw is None
+              or wall_time - min(self.odom_arrived, self.imu_arrived) > 0.75):
             self.drive()
             return
         stamp = self.odom.header.stamp
@@ -239,7 +309,8 @@ class Driver(Node):
             self.last_report = now
             self.get_logger().info(f'{self.stage}: {now:.2f} {self.pose[0]:.3f} {self.pose[1]:.3f} {self.pose[2]:.3f}')
         if self.stage == 'start':
-            self.drive()
+            if not self.profile.real:
+                self.drive()
             if self.ready_file and self.last_image is not None and self.scan is not None:
                 self.ready_file.touch()
                 self.ready_file = None
@@ -256,7 +327,8 @@ class Driver(Node):
                                       'park_entry' if north else 'gate')
             else:
                 self.stationary_since = None
-                self.drive(0.0, float(np.clip(2.4 * error, -0.85, 0.85)))
+                pivot_limit = min(0.85, self.profile.turn_limit)
+                self.drive(0.0, float(np.clip(2.4 * error, -pivot_limit, pivot_limit)))
             return
         waits = {'brake_hold', 'detect_blocks', 'detect_bay', 'park_hold', 'wait_gate', 'done'}
         if self.stage in waits:
@@ -294,7 +366,13 @@ class Driver(Node):
             'finish': ('done', None, 0.20),
         }
         next_name, next_path, speed = next_stage[self.stage]
-        v, omega, arrived = self.path.follow(*self.pose, speed, reverse=self.stage == 'reverse_parking')
+        if self.profile.pace == 'fast':
+            if self.stage == 'brake':
+                speed = self.profile.speed_limit
+            elif self.stage in ('approach_parking', 'gate'):
+                speed += 0.02
+        v, omega, arrived = self.path.follow(*self.pose, speed, self.profile.speed_limit,
+                                            self.profile.turn_limit, reverse=self.stage == 'reverse_parking')
         self.drive(v, omega)
         if arrived:
             self.change_stage(next_name, now, next_path)
@@ -303,17 +381,19 @@ class Driver(Node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ready-file', type=Path)
-    args, ros_args = parser.parse_known_args()
+    args, profile, ros_args = configure(parser)
     rclpy.init(args=ros_args)
-    driver = Driver(args.ready_file)
+    driver = None
     try:
+        driver = Driver(profile, args.ready_file)
         rclpy.spin(driver)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        if rclpy.ok():
-            driver.drive()
-        driver.destroy_node()
+        if driver is not None:
+            if rclpy.ok():
+                driver.drive()
+            driver.destroy_node()
         rclpy.try_shutdown()
 
 
