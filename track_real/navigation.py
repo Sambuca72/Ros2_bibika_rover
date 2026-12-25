@@ -8,6 +8,7 @@ import numpy as np
 
 from vision_track import (
     bay_ahead,
+    raised_bands,
     detect_blue_parking,
     detect_finish_line,
     detect_gate_bar,
@@ -66,9 +67,9 @@ class Scan:
         hits = d[(d > 0.05) & (abs(self.y) < 0.13)]
         return float(np.partition(hits, 1)[1]) if len(hits) >= 2 else 9.99
 
-    def flag(self):
+    def flag(self, half=0.18):
         # Offset vertical flag, base of raised arm is outside the corridor.
-        m = (self.x > 0.25) & (self.x < 0.91) & (abs(self.y) < 0.18)
+        m = (self.x > 0.25) & (self.x < 0.91) & (abs(self.y) < half)
         if m.sum() < 2:
             return None
         near = m & (self.x < self.x[m].min() + 0.08)
@@ -329,16 +330,20 @@ class Navigator:
             self.open = 0
         if self.new_cam and self.new_scan:
             red, _ = detect_gate_bar(frame, c)
-            flag = scan.flag()
+            slope = raised_bands(frame)
+            flag = scan.flag(0.15 if slope else 0.18)
             self.red = max(red, self.red)
-            if flag:
+            if flag and self.flag is None and not slope:
                 self.flag = flag
             visible = self.red >= c["gate_red_closed_px"]
             lifted = self.flag is not None and scan.clear(*self.flag, 0.055, 0.10)
             visual = visible and red < 0.32 * self.red
+            if slope is not None:
+                visual = slope
             clear = (
                 flag is None
                 and (lifted if self.flag else visual)
+                and slope is not False
                 and (not visible or visual)
                 and scan.clear(0.66, 0.0, 0.09, 0.04)
             )
@@ -358,8 +363,11 @@ class Navigator:
         if final and self.s < 0.34:
             # Recheck after the Guided service handshake, including a start at the gate.
             red, _ = detect_gate_bar(frame, c)
+            slope = raised_bands(frame)
             check(
-                scan.flag() is None and red < max(c["gate_red_closed_px"], 0.48 * self.red),
+                scan.flag(0.15 if slope else 0.18) is None
+                and slope is not False
+                and (slope or red < max(c["gate_red_closed_px"], 0.48 * self.red)),
                 "gate closed again",
             )
         if self.route is None:

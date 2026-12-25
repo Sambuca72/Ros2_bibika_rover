@@ -294,3 +294,26 @@ def annotate_frame(bgr, cfg, info, pts_l, pts_r, pts_c):
     cv2.putText(vis, line1, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 180), 1, cv2.LINE_AA)
     cv2.putText(vis, line2, (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
     return vis
+
+
+def raised_bands(bgr):
+    """Estimate boom slope from the two markings beside the hinge.
+
+    True = steep, False = low, None = no unambiguous pair. Ignore the flag
+    on the opposite side and the much larger base of the gate.
+    """
+    b, g, r = cv2.split(bgr[125:300, 320:510].astype(np.int16))
+    bands = ((r >= 38) & (r - g > 21) & (r - b > 21)).astype(np.uint8)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(bands)
+    marks = [
+        (x, y, area)
+        for (_, _, w, h, area), (x, y) in zip(stats[1:], centers[1:])
+        if 14 <= area <= 350 and max(w, h) < 40
+    ]
+    if len(marks) != 2:
+        return None
+    (x0, y0, a0), (x1, y1, a1) = marks
+    dx, dy = abs(x0 - x1), abs(y0 - y1)
+    if not 18 < np.hypot(dx, dy) < 90 or min(a0, a1) < .45 * max(a0, a1):
+        return None
+    return bool(dy >= 1.65 * dx)

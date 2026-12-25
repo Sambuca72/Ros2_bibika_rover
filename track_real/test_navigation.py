@@ -158,6 +158,21 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(n.stage, "GATE")
             self.assertTrue(n.skipped)
 
+    def test_partial_gate_lift(self):
+        for rise, expected in [(8, "WAIT_GATE"), (30, "WAIT_GATE"), (48, "FINISH")]:
+            n = Navigator(CFG, "gate")
+            n.change("WAIT_GATE", 0.0)
+            n.red = 700
+            n.flag = (0.58, 0.10)
+            im = frame("lane")
+            # Two bands 22 pixels apart horizontally. A shallow slope must veto
+            # even a completely empty lidar corridor and a low red pixel count.
+            for u, v in [(370, 210 - rise), (392, 210)]:
+                im[v : v + 6, u : u + 9] = (10, 15, 194)
+            for i in range(36):
+                n.tick(i * 0.1, 0.0, pi, laser(), im, i, i, still=True)
+            self.assertEqual(n.stage, expected)
+
     def test_gate_reclosed(self):
         for closed in ("lidar", "camera"):
             n = Navigator(CFG, "finish")
