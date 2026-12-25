@@ -74,11 +74,11 @@ slalom_bumper_half_y: 0.088
 # Stage 5: Front-in parking + >=2s pause + yaw-stabilized reverse exit
 park_min_s_after_slalom: 1.75
 # Local frame at entry to the parking straight, +x along lane, +y toward bays.
-park_blue_roi: [0, 212, 210, 395]
+park_blue_roi: [0, 185, 210, 395]
 park_blue_min_frac: 0.025
 park_first_m: 0.40
 park_bay_spacing: 0.54
-park_depth_m: 0.77
+park_depth_m: 0.815
 park_pivot_v: 0.055
 park_pivot_w: 0.32
 park_front_stop_m: 0.24

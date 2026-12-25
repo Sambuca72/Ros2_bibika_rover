@@ -7,6 +7,7 @@ from math import atan2, cos, sin, pi, hypot, isfinite
 import numpy as np
 
 from vision_track import (
+    bay_ahead,
     detect_blue_parking,
     detect_finish_line,
     detect_gate_bar,
@@ -111,7 +112,9 @@ class Navigator:
             "finish": "FINISH",
         }[start]
         self.x = self.y = self.yaw = 0.0
-        self.second = cfg["park_first_m"] + cfg["park_bay_spacing"] if start == "skip" else 0.0
+        self.second = (
+            cfg["park_first_m"] + cfg["park_bay_spacing"] if start in ("parking", "skip") else 0.0
+        )
         self.turn = self.second + cfg["gate_turn_after_second_m"]
         self.gate_line = self.turn - cfg["gate_line_after_turn_m"]
         if start == "gate":
@@ -123,6 +126,12 @@ class Navigator:
         self.first = cfg["park_first_m"]
         self.radius = cfg["park_pivot_v"] / cfg["park_pivot_w"]
         self.chosen = 0
+        self.attempt = 1
+        self.skipped = ""
+        self.entered_bay = False
+        self.paint = 0
+        self.centres = deque(maxlen=5)
+        self.initial_target = None
         self.votes = deque(maxlen=5)
         self.blue = self.lock = self.line = self.finish = self.open = 0
         self.scan_id = self.cam_id = self.blind = self.entered = None
@@ -158,7 +167,7 @@ class Navigator:
         free = 1 - occupied
         h = hits[occupied]
         # A single stray point is not a second marker. Repeated clusters block the turn.
-        if len(h) < 3 or counts[free] >= 2 or np.ptp(h) > 0.25:
+        if len(h) < 3 or counts[free] >= 2 or np.ptp(h) > 0.41:
             return None
         offset = 0.5 * (h.min() + h.max()) - centers[occupied]
         if abs(offset) > 0.20:
@@ -169,6 +178,12 @@ class Navigator:
             return None
         return free + 1, float(offset)
 
+    def bypass(self, t, reason):
+        self.skipped = reason
+        self.change("REJOIN", t)
+        self.note = f"SKIP {reason}"
+        return 0.06, limit(-1.6 * self.yaw, 0.2)
+
     def approach(self, t, scan, frame):
         c = self.c
         if self.new_cam:
@@ -177,35 +192,58 @@ class Navigator:
         if self.new_scan:
             self.votes.append(self.observe_bays(scan))
         if not self.chosen:
+            # Three views on the move. A positive result ends the search immediately.
+            # A glimpse of blue supports a smaller quorum; a clear scan of the
+            # marker is sufficient if the side of the image is washed out.
             good = [v for v in self.votes if v]
-            if len(good) >= 4 and self.blue >= 2 and len({v[0] for v in good}) == 1:
-                offsets = [v[1] for v in good]
-                check(np.ptp(offsets) < 0.11, "unstable bay position")
+            offsets = [v[1] for v in good]
+            if (
+                len(good) >= (3 if self.blue else 4)
+                and len({v[0] for v in good}) == 1
+                and np.ptp(offsets) < 0.11
+                and self.votes[-1]
+            ):
                 self.chosen = good[0][0]
-                self.first += float(np.median(offsets))
+                shift = float(np.median(offsets))
+                self.first += shift
                 self.second = self.first + c["park_bay_spacing"]
                 self.target = self.first if self.chosen == 1 else self.second
                 self.turn = self.second + c["gate_turn_after_second_m"]
                 self.gate_line = self.turn - c["gate_line_after_turn_m"]
-                self.votes.clear()
+                self.initial_target = self.target
+                self.votes = deque(((v[0], v[1] - shift) if v else None for v in self.votes), maxlen=5)
                 self.change("APPROACH", t)
             else:
-                check(
-                    self.x < self.first - self.radius - 0.04, "bay unknown: check blue paint and lidar"
-                )
-                return 0.06, limit(-1.5 * self.yaw, 0.20)
-        # Slow slightly for one bad observation. Never cross the turn point
-        # on a stale decision or turn through a newly detected cluster.
+                if self.x >= (0.065, 0.135, 0.225)[self.attempt - 1]:
+                    if self.attempt == 3:
+                        return self.bypass(t, "ambiguous bays")
+                    self.attempt += 1
+                    self.votes.clear()
+                return 0.06, limit(-1.5 * self.yaw, 0.2)
+        # Once selected, recheck the target itself. The marker in the other
+        # bay can disappear from view while its neighbour remains clear.
         if self.x >= self.target - self.radius:
-            check(self.x < self.target - self.radius + 0.045, "turn point passed")
-            confirmed = sum(1 for v in self.votes if v and v[0] == self.chosen and abs(v[1]) < 0.11)
-            if not (confirmed >= 3 and self.votes[-1] and self.votes[-1][0] == self.chosen):
-                check(self.x < self.target - self.radius + 0.025, "bay not confirmed before turn")
-                return 0.055, limit(-1.6 * self.yaw, 0.20)
-            check(abs(self.yaw) < 0.13 and abs(self.y) < 0.06, "parking approach misaligned")
+            beyond = self.x - (self.target - self.radius)
+            if beyond > 0.04:
+                return self.bypass(t, "turn passed")
+            dx, dy = self.local(self.target, 0.81)
+            visible = scan.clear(dx, dy, 0.12, 0.08)
+            u = self.x + scan.x * cos(self.yaw) - scan.y * sin(self.yaw)
+            v = self.y + scan.x * sin(self.yaw) + scan.y * cos(self.yaw)
+            blocked = np.count_nonzero((abs(u - self.target) < 0.22) & (v > 0.31) & (v < 1.1)) >= 2
+            if blocked or not visible or abs(self.yaw) > 0.15 or abs(self.y) > 0.075:
+                if beyond >= 0.026:
+                    return self.bypass(t, "turn unsafe")
+                return 0.055, limit(-1.6 * self.yaw, 0.2)
             self.change("TURN_IN", t)
             return c["park_pivot_v"], c["park_pivot_w"]
         return 0.085, limit(-1.6 * self.yaw - 1.5 * self.y, 0.22)
+
+    def retreat(self, t, scan, frame, still, reason):
+        # Only from a known entry path and with a clear rear sector (checked in tick).
+        self.skipped = reason
+        self.change("REVERSE", t)
+        return self.parking(t, scan, frame, still)
 
     def parking(self, t, scan, frame, still):
         c = self.c
@@ -221,9 +259,29 @@ class Navigator:
             check(
                 abs(self.x - self.target) < 0.12 and abs(self.yaw - pi / 2) < 0.24, "entry misaligned"
             )
-            check(self.front > c["park_front_stop_m"], "obstacle in bay")
+            if self.front <= c["park_front_stop_m"]:
+                return self.retreat(t, scan, frame, still, "obstacle in bay")
+            if self.new_cam and self.y < 0.48:
+                seen, offset = bay_ahead(frame, c)
+                if seen:
+                    self.paint += 1
+                if seen and offset is not None and abs(offset) < 0.21 and abs(self.yaw - pi / 2) < 0.16:
+                    self.centres.append(self.x + offset + 0.42 * cos(self.yaw))
+                    if len(self.centres) >= 4 and self.initial_target is not None:
+                        visual = float(np.median(self.centres))
+                        # The marker is not necessarily centred inside its bay.
+                        delta = limit(visual - self.initial_target, 0.115)
+                        correction = limit(self.initial_target + delta - self.target, 0.008)
+                        self.target += correction
+                        self.second += correction
+                        self.turn += correction
+                        self.gate_line += correction
+                self.note = f"paint={self.paint} center={self.target:.3f}"
+            if self.y >= 0.265 and self.paint < 2:
+                return self.retreat(t, scan, frame, still, "no blue bay ahead")
             if self.y < c["park_depth_m"]:
                 return 0.085, limit(1.6 * (pi / 2 - self.yaw) + 2.0 * (self.x - self.target), 0.22)
+            self.entered_bay = True
             self.change("PARKED", t)
         if self.stage == "PARKED":
             check(t - self.entered < 12.0, "parking not stationary")
@@ -297,6 +355,13 @@ class Navigator:
         if self.stage == "WAIT_GATE":
             return self.wait_gate(t, scan, frame, still)
         final = self.stage == "FINISH"
+        if final and self.s < 0.34:
+            # Recheck after the Guided service handshake, including a start at the gate.
+            red, _ = detect_gate_bar(frame, c)
+            check(
+                scan.flag() is None and red < max(c["gate_red_closed_px"], 0.48 * self.red),
+                "gate closed again",
+            )
         if self.route is None:
             if final:
                 self.route = Route(
@@ -431,6 +496,10 @@ class Navigator:
             v, w = self.road(t, scan, frame, still)
         else:
             v, w = self.parking(t, scan, frame, still)
+        if self.skipped and self.stage in ("REVERSE", "TURN_OUT", "REJOIN", "GATE"):
+            self.note = f"SKIP {self.skipped}" + (
+                " " + self.note if self.stage in ("REJOIN", "GATE") and "SKIP" not in self.note else ""
+            )
         if v < 0:
             check(scan.bumper(True) > self.c["rear_stop_m"], "rear obstacle")
             check(scan.clear(-0.36, 0.0, 0.10, 0.04), "rear scan uncertain")

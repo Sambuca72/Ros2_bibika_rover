@@ -24,6 +24,8 @@ def frame(kind="lane", exposure=1.0):
     )
     if kind == "parking":
         im[220:305, :125] = (165, 104, 57)
+    elif kind == "bay":
+        im[215:400, 165:505] = (165, 104, 57)
     elif kind == "closed":
         im[202:222, 190:370] = (18, 23, 165)
     elif kind == "line":
@@ -87,21 +89,82 @@ class NavigationTests(unittest.TestCase):
 
     def test_blocked_before_turn(self):
         n = Navigator(CFG)
-        with self.assertRaisesRegex(Stop, "not confirmed"):
-            for i in range(45):
-                extras = [(0.4 - n.x, 0.8)] if i >= 12 else []
-                n.tick(i * 0.1, 0.008, 0.0, laser((0.94 - n.x, 0.8), *extras), frame("parking"), i, i)
-        self.assertEqual(n.stage, "APPROACH")
+        for i in range(45):
+            extras = [(0.4 - n.x, 0.8)] if i >= 12 else []
+            n.tick(i * 0.1, 0.008, 0.0, laser((0.94 - n.x, 0.8), *extras), frame("parking"), i, i)
+            self.assertNotIn(n.stage, ("TURN_IN", "ENTER", "PARKED"))
+        self.assertEqual(n.skipped, "turn unsafe")
+        self.assertEqual(n.stage, "GATE")
 
     def test_obstacle_is_not_parking_success(self):
         for bay in (1, 2):
             n = Navigator(CFG)
             n.stage = "ENTER"
+            n.y = 0.33
             n.target = n.x = 0.4 if bay == 1 else 0.94
             n.chosen = bay
-            with self.assertRaisesRegex(Stop, "obstacle"):
-                n.tick(1.0, 0.0, pi / 2, laser((0.22, 0)), frame(), 1, 1)
-            self.assertEqual(n.stage, "ENTER")
+            v, w = n.tick(1.0, 0.0, pi / 2, laser((0.22, 0)), frame(), 1, 1)
+            self.assertLess(v, 0.0)
+            self.assertEqual(n.stage, "REVERSE")
+            self.assertEqual(n.skipped, "obstacle in bay")
+            self.assertFalse(n.entered_bay)
+            with self.assertRaisesRegex(Stop, "rear obstacle"):
+                n.tick(1.1, 0.0, pi / 2, laser((-0.28, 0)), frame(), 2, 2)
+
+    def test_missing_bay_in_front(self):
+        n = Navigator(CFG)
+        n.stage = "ENTER"
+        n.target = n.x = 0.4
+        n.y = 0.2
+        angle = pi / 2
+        travel = 0.008
+        maximum = 0.0
+        for i in range(130):
+            v, w = n.tick(i * 0.1, travel, angle, laser(), frame("lane"), i, i)
+            maximum = max(n.y, maximum)
+            travel = v * 0.1
+            angle = wrap(angle + w * 0.1)
+            self.assertNotIn(n.stage, ("PARKED", "SEARCH", "APPROACH"))
+            if n.stage == "GATE":
+                break
+        self.assertLess(maximum, 0.28)
+        self.assertEqual(n.stage, "GATE")
+        self.assertLess(abs(n.y), 0.08)
+        self.assertFalse(n.entered_bay)
+        self.assertEqual(n.skipped, "no blue bay ahead")
+
+    def test_look_again_and_park(self):
+        for delay in (0, 13, 26):
+            n = Navigator(CFG)
+            for i in range(55):
+                scan = laser() if i < delay else laser((0.94 - n.x, 0.81))
+                n.tick(i * 0.1, 0.006, 0.0, scan, frame("lane"), i, i)
+                if n.stage == "TURN_IN":
+                    break
+            self.assertEqual(n.stage, "TURN_IN")
+            self.assertEqual(n.chosen, 1)
+            self.assertEqual(n.attempt, (0, 13, 26).index(delay) + 1)
+            self.assertFalse(n.skipped)
+
+    def test_no_marker_or_both_occupied(self):
+        for both in (False, True):
+            n = Navigator(CFG)
+            for i in range(60):
+                scan = laser((0.4 - n.x, 0.8), (0.94 - n.x, 0.8)) if both else laser()
+                n.tick(0.1 * i, 0.006, 0.0, scan, frame("parking"), i, i)
+                self.assertEqual(n.chosen, 0)
+                self.assertNotIn(n.stage, ("TURN_IN", "PARKED"))
+            self.assertEqual(n.attempt, 3)
+            self.assertEqual(n.stage, "GATE")
+            self.assertTrue(n.skipped)
+
+    def test_gate_reclosed(self):
+        for closed in ("lidar", "camera"):
+            n = Navigator(CFG, "finish")
+            scan = laser((0.55, 0.11)) if closed == "lidar" else laser()
+            im = frame("closed" if closed == "camera" else "lane")
+            with self.assertRaisesRegex(Stop, "gate closed again"):
+                n.tick(0.0, 0.0, pi, scan, im, 1, 1)
 
     def test_rear_stop(self):
         n = Navigator(CFG)
@@ -169,11 +232,14 @@ class NavigationTests(unittest.TestCase):
                     target = first + 0.54 * (2 - occupied)
                     park_im = frame("parking", brightness)
                     lane = frame("lane", brightness)
+                    bay = frame("bay", brightness)
                     paused = False
                     for i in range(570):
                         a, b = marker - x, 0.81 - y
                         s = laser((a * cos(h) + b * sin(h), b * cos(h) - a * sin(h)))
                         image = park_im if n.stage in ("SEARCH", "APPROACH") else lane
+                        if n.stage in ("TURN_IN", "ENTER"):
+                            image = bay
                         v, w = n.tick(i * 0.08, d, h, s, image, i, i, abs(d) < 0.001)
                         if n.stage == "PARKED":
                             self.assertAlmostEqual(x, target, delta=0.10)
@@ -187,6 +253,8 @@ class NavigationTests(unittest.TestCase):
                         y += d * sin(h + 0.5 * turn)
                         h = wrap(h + turn)
                     self.assertTrue(paused)
+                    self.assertFalse(n.skipped)
+                    self.assertTrue(n.entered_bay)
                     self.assertEqual(n.chosen, 3 - occupied)
                     self.assertEqual(n.stage, "GATE")
                     self.assertLess(abs(y), 0.08)

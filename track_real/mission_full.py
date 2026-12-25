@@ -236,7 +236,9 @@ class FullMissionNode:
         msg.twist.angular.z = float(w)
         self.pub.publish(msg)
 
-    def engage_guided(self):
+    def engage_guided(self, *, initial=False):
+        if not initial:
+            require(self.state(4, True, check_flying=False), "Возобновление только из Hold + Armed")
         _, st = self.last["/ap/status"]
         if st.mode != 15:
             ans = self.call(self.mode, ModeSwitch.Request(mode=15))
@@ -244,6 +246,7 @@ class FullMissionNode:
             self.spin(2.0, lambda: self.last["/ap/status"][1].mode == 15)
         _, st = self.last["/ap/status"]
         if not st.armed:
+            require(initial, "Disarm при возобновлении, повторный Arm запрещён")
             pre_res = None
             for _ in range(4):
                 pre_res = self.call(self.pre, Trigger.Request())
@@ -412,7 +415,7 @@ class FullMissionNode:
 
         enabled = False
         try:
-            self.engage_guided()
+            self.engage_guided(initial=True)
             enabled = True
 
             odom0 = self.last["/odom"][1]
@@ -957,7 +960,8 @@ class FullMissionNode:
                 camera_id, scan_id = fresh["/camera/image_raw"][0], fresh["/scan"][0]
                 still = holding and abs(twist.linear.x)<.018 and abs(twist.angular.z)<.05
                 try:
-                    scan = Scan(self.last["/scan"][1], self.cfg["laser_x_offset"])
+                    sc = self.last["/scan"][1]
+                    scan = Scan(sc, self.cfg["laser_x_offset"])
                     v, w = nav.tick(now, travel, wrap(yaw-yaw0), scan, frame, scan_id, camera_id, still)
                 except Stop as exc:
                     if not holding:
@@ -967,7 +971,8 @@ class FullMissionNode:
                     (self.run_dir / "stop.txt").write_text(reason)
                     raise RuntimeError(reason) from exc
 
-                stop = ((args.stop_after == "parking" and nav.stage == "REVERSE")
+                stop = ((args.stop_after == "parking" and ((nav.stage=="REVERSE" and nav.entered_bay)
+                        or (nav.skipped and nav.stage=="REJOIN")))
                         or (args.stop_after == "exit" and nav.stage == "GATE")
                         or (args.stop_after == "gate_stop" and nav.stage == "WAIT_GATE")
                         or (args.stop_after == "gate" and nav.stage == "FINISH")
@@ -991,10 +996,10 @@ class FullMissionNode:
                 else:
                     self.cmd(v, w)
 
-                note = f"B{nav.chosen} x={nav.x:.2f} y={nav.y:.2f} {nav.note}"
+                note = f"B{nav.chosen} try={nav.attempt} x={nav.x:.2f} y={nav.y:.2f} {nav.note}"
                 capture = elapsed - last_sample >= .22 or nav.stage != last_stage
                 if capture:
-                    self.save_sample(self.last["/scan"][1], frame, sample)
+                    self.save_sample(sc, frame, sample)
                     last_sample = elapsed
                     sample += 1
                 writer.writerow([elapsed, nav.stage, nav.chosen, nav.x, nav.y, nav.yaw, v, w,

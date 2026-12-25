@@ -41,20 +41,45 @@ def detect_blue_parking(bgr, cfg):
     """Detect bright blue parking bay paint on the left side of the road."""
     x0, y0, x1, y1 = cfg["park_blue_roi"]
     patch = bgr[y0:y1, x0:x1]
+    bm = blue_mask(patch)
+    frac = float(np.count_nonzero(bm)) / float(bm.size)
+    return frac >= cfg["park_blue_min_frac"], frac
+
+
+def blue_mask(patch):
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     b = patch[:, :, 0].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
     bm = (
-        (b - r >= 27)
-        & (b >= 65)
-        & (hsv[:, :, 0] >= 92)
-        & (hsv[:, :, 0] <= 132)
+        (b - r >= 18)
+        & (b >= 38)
+        & (hsv[:, :, 0] >= 79)
+        & (hsv[:, :, 0] <= 134)
         & (hsv[:, :, 1] >= 65)
     )
     # Reject tiny blue reflections. Require a contiguous patch, not a single hue.
-    bm = cv2.morphologyEx(bm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    frac = float(np.count_nonzero(bm)) / float(bm.size)
-    return frac >= cfg["park_blue_min_frac"], frac
+    return cv2.morphologyEx(bm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def bay_ahead(bgr, cfg):
+    """Confirm the mouth directly ahead. Estimate offset only between two visible edges."""
+    mask = blue_mask(bgr[185:416])
+    center = int(cfg["target_x"])
+    visible = float(mask[:, center-95:center+95].mean()) > .062
+    offsets = []
+    for row in mask[::6]:
+        if not row[center]:
+            continue
+        left = np.flatnonzero(~row[:center].astype(bool))
+        right = np.flatnonzero(~row[center:].astype(bool))
+        if not left.size or not right.size:
+            continue
+        lo, hi = left[-1], center+right[0]
+        if 160 < hi-lo < 590:
+            offsets.append(((lo+hi)*.5-center)*.52/(hi-lo))
+    if len(offsets) < 4 or np.std(offsets)>.042:
+        return visible, None
+    return visible, float(np.median(offsets))
 
 
 def detect_white_stopline(bgr, cfg):
@@ -107,7 +132,7 @@ def detect_finish_line(bgr, cfg):
     b = patch[:, :, 0].astype(np.int16)
     g = patch[:, :, 1].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
-    gm = ((g - r >= 11) & (g >= 76) & (b >= 65) & (r <= 185)
+    gm = ((g - r >= 11) & (g >= 76) & (b >= 38) & (r <= 185)
           & (abs(b-g) < 28) & (b-r >= 8))
     green_frac = float(np.count_nonzero(gm)) / float(gm.size)
 
