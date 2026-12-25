@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+
+/track_real/runs/
+/ros-home/
+/bibika
+/sensors

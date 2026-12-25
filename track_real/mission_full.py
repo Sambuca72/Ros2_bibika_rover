@@ -5,11 +5,9 @@ Stations:
   2. SPRINT_STRIPES  : Faster straight sprint to 5 yellow stripes (+roll-in), >=1.15s Hold pause
   3. BUMPS_ZIGZAG    : Turn 1 -> 2 speed bumps -> Turn 2 & 50cm Zig-Zag (with anti-stall) -> detect 1st box
   4. SLALOM_BOXES    : Lidar-detected alternating slalom around 3 construction boxes + live repulsor
-  5. PARK_*          : 180-deg turn -> lidar free-bay detection -> front-in entry -> >=2.3s Hold ->
-                       gyro-stabilized reverse exit -> pivot back east
-  6. INNER_TO_GATE   : Inner 180-deg right hairpin -> 40cm lane -> stop at white stop-line / red gate arm ->
-                       wait in Hold until red arm lifts -> resume
-  7. TO_FINISH       : Second 180-deg left hairpin -> checkered finish / green mat -> roll-in -> full stop
+  5. Parking: marker and blue paint -> front-in -> Hold -> retrace -> lock on lane
+  6. Gate: right hairpin -> stop -> observe lift while in Hold
+  7. Finish: pass gate -> left hairpin -> confirm finish -> stop
 """
 
 import argparse
@@ -37,6 +35,7 @@ from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Image, LaserScan
 from std_srvs.srv import SetBool, Trigger
 
+from navigation import Navigator, Scan, Stop
 from vision_track import (
     annotate_frame,
     detect_blue_parking,
@@ -45,7 +44,6 @@ from vision_track import (
     detect_green,
     detect_lane_road,
     detect_stripes,
-    detect_white_stopline,
 )
 
 sys.path.insert(0, str(Path("../bibika").resolve()))
@@ -332,7 +330,9 @@ class FullMissionNode:
 
         if args.dry_run:
             yaw0 = yaw_from_odom(self.last["/odom"][1])
-            for i in range(4):
+            preview = Navigator(self.cfg)
+            last_keys = None
+            for i in range(6):
                 self.spin(0.35)
                 bgr = self.bgr_from_msg(self.last["/camera/image_raw"][1])
                 pts = scan_points_robot(self.last["/scan"][1], self.cfg["laser_x_offset"])
@@ -344,6 +344,18 @@ class FullMissionNode:
                 hit_f, gfrac, crows = detect_finish_line(bgr, self.cfg)
                 d_bump, _ = corridor_distance(pts, self.cfg["bumper_half_y"])
                 yaw_deg = math.degrees(wrap(yaw_from_odom(self.last["/odom"][1]) - yaw0))
+                obs = self.last["/scan"][1]
+                scan = Scan(obs, self.cfg["laser_x_offset"])
+                camera_key, scan_key, odom_key = (self.last[topic][1].header.stamp for topic in
+                                                  ("/camera/image_raw", "/scan", "/odom"))
+                keys = [(k.sec, k.nanosec) for k in (camera_key, scan_key, odom_key)]
+                require(last_keys is None or all(k > old for k, old in zip(keys, last_keys)),
+                        "Проверка без движения: устаревшие данные")
+                last_keys = keys
+                # Run the same parking vote, but never enable control or publish a command.
+                if not preview.chosen:
+                    preview.tick(clock(), 0., math.radians(yaw_deg), scan, bgr, keys[1], keys[0])
+                self.save_sample(obs, bgr, i)
                 info = dict(
                     stage="DRY_RUN", t=i * 0.35, dist=0.0, yaw_deg=yaw_deg,
                     err=err or 0.0, v=0.0, w=0.0, front=min(9.99, d_bump),
@@ -353,9 +365,14 @@ class FullMissionNode:
                 print(
                     f"DRY {i}: err={0.0 if err is None else err:+.3f} L/R=({len(pl)},{len(pr)}) "
                     f"strp={hit_s}({sfrac:.3f}) green={is_g}({gn}) blue={is_b}({bfrac:.3f}) "
-                    f"gate_r={red_px} fin={hit_f}({gfrac:.2f},{crows}) bump={d_bump:.2f}m",
+                    f"gate_r={red_px} fin={hit_f}({gfrac:.2f},{crows}) bump={d_bump:.2f}m "
+                    f"rear={scan.bumper(True):.2f} bay={preview.chosen} {preview.note}",
                     flush=True,
                 )
+            if preview.chosen:
+                print(f"ПАРКОВКА: свободно место {preview.chosen}, центр в {preview.target:.2f} м вдоль дороги")
+            else:
+                print("ПАРКОВКА: нет подтверждения. Перед тестом парковки проверьте положение и разметку.")
             print(f"DRY-RUN OK. Сохранено {self.img_idx} кадров в {self.run_dir}", flush=True)
             return
 
@@ -401,8 +418,8 @@ class FullMissionNode:
             odom0 = self.last["/odom"][1]
             prev_x, prev_y = odom0.pose.pose.position.x, odom0.pose.pose.position.y
             yaw0 = yaw_from_odom(odom0)
-            # If starting directly at a westbound stage (slalom/to_parking/gate), shift yaw0 by pi so east=0, west=pi
-            if args.start_stage in ("slalom", "to_parking", "gate"):
+            # If starting directly at a westbound stage (slalom/to_parking/gate/finish), shift yaw0 by pi so east=0, west=pi
+            if args.start_stage in ("slalom", "to_parking", "gate", "finish"):
                 yaw0 = wrap(yaw0 - math.pi)
 
             stage_map = {
@@ -410,9 +427,10 @@ class FullMissionNode:
                 "bumps": "BUMPS_ZIGZAG",
                 "slalom": "SLALOM_INIT",
                 "to_parking": "TO_PARKING",
-                "parking": "PARK_SEARCH",
-                "gate": "INNER_TO_GATE",
-                "finish": "TO_FINISH",
+                "parking": "parking",
+                "exit": "exit",
+                "gate": "gate",
+                "finish": "finish",
             }
             stage = stage_map[args.start_stage]
 
@@ -440,22 +458,6 @@ class FullMissionNode:
             slalom_rec_dir = 1.0     # +1 left, -1 right
             slalom_rec_t0 = 0.0
 
-            # Parking state
-            park_east_s = 0.0
-            park_blue_s = None
-            park_votes_left_occ = 0
-            park_votes_right_occ = 0
-            park_chosen_bay = None  # "left" or "right"
-            park_drive_s = 0.0
-            park_abort_to_right = False
-            park_exit_u_east = 0.90
-
-            # Gate / Finish state
-            gate_seen_east_to_west = (args.start_stage == "gate")
-            gate_pass_yaw = math.pi
-            finish_east_s = 0.0
-            finish_seen_s = None
-
             t0 = clock()
             step = 0
             yaw_deg = 0.0
@@ -470,6 +472,9 @@ class FullMissionNode:
             )
 
             while clock() - t0 < args.max_time:
+                if stage in ("parking", "skip", "exit", "gate", "finish"):
+                    self.run_navigation(stage, args, yaw0, t0, dist)
+                    return
                 now_t = clock()
                 el = now_t - t0
                 require(self.state(15, True), "Потерян статус Guided/Armed")
@@ -493,7 +498,7 @@ class FullMissionNode:
                 bgr = self.bgr_from_msg(im)
 
                 # Stage-appropriate emergency front bumper (disabled during reverse!)
-                if stage in ("PARK_REVERSE", "SLALOM_RECOVER"):
+                if stage == "SLALOM_RECOVER":
                     d_bump = float("inf")
                     bump_lim = 0.0
                 elif stage == "SLALOM_BOXES":
@@ -501,24 +506,13 @@ class FullMissionNode:
                         pts, self.cfg["slalom_bumper_half_y"], min_points=3, x_min=0.05, x_max=2.0
                     )
                     bump_lim = self.cfg["slalom_bumper_m"]
-                elif stage == "TO_FINISH" and stage_s < 2.00:
-                    # Narrow bumper while passing between the barrier gate posts & traffic-light stand (40 cm lane)
-                    d_bump, _ = corridor_distance(
-                        pts, 0.070, min_points=3, x_min=0.05, x_max=2.0
-                    )
-                    bump_lim = 0.11
-                elif stage == "PARK_DRIVE_IN":
-                    d_bump, _ = corridor_distance(
-                        pts, self.cfg["bumper_half_y"], min_points=3, x_min=0.06, x_max=2.0
-                    )
-                    bump_lim = 0.14  # soft park_front_stop_m handles normal stop cleanly
                 else:
                     d_bump, _ = corridor_distance(
                         pts, self.cfg["bumper_half_y"], min_points=2, x_min=0.06, x_max=2.5
                     )
                     bump_lim = self.cfg["bumper_stop_m"]
 
-                if stage not in ("PARK_REVERSE", "SLALOM_RECOVER") and d_bump < bump_lim:
+                if stage != "SLALOM_RECOVER" and d_bump < bump_lim:
                     self.save_debug_image(
                         bgr,
                         dict(stage="BUMPER_STOP", t=el, dist=dist, yaw_deg=yaw_deg,
@@ -818,7 +812,7 @@ class FullMissionNode:
                     if stage_s >= self.cfg["park_min_s_after_slalom"] and eastbound:
                         if args.skip_parking:
                             print(f"[{el:.1f}s] --skip-parking: едем сразу к INNER_TO_GATE", flush=True)
-                            stage = "INNER_TO_GATE"
+                            stage = "skip"
                             stage_s = 0.0
                             err_f = None
                             continue
@@ -829,13 +823,8 @@ class FullMissionNode:
                                  err=0.0, v=0.0, w=0.0, front=min(9.99, d_bump), extra="enter"),
                             [], [], [], tag="park_search",
                         )
-                        stage = "PARK_SEARCH"
+                        stage = "parking"
                         stage_s = 0.0
-                        park_east_s = 0.0
-                        park_blue_s = None
-                        park_votes_left_occ = 0
-                        park_votes_right_occ = 0
-                        park_chosen_bay = None
                         err_f = 0.0
                         continue
 
@@ -859,397 +848,9 @@ class FullMissionNode:
                         v_cmd = self.compute_curve_speed(abs(err_f))
 
                 # ================================================================
-                # STAGE 5B: PARK_SEARCH (global east-frame bay coordinates + lidar voting)
-                # ================================================================
-                elif stage == "PARK_SEARCH":
-                    park_east_s += ds
-                    _, bfrac = detect_blue_parking(bgr, self.cfg)
-
-                    # Transform lidar points into the eastbound parking-straight frame (origin = PARK_SEARCH start)
-                    cy_p, sy_p = math.cos(yaw_rel), math.sin(yaw_rel)
-                    if pts.shape[0] > 0:
-                        u_pts_p = park_east_s + pts[:, 0] * cy_p - pts[:, 1] * sy_p
-                        y_pts_p = pts[:, 0] * sy_p + pts[:, 1] * cy_p
-                        m_y = (y_pts_p >= 0.28) & (y_pts_p <= 1.25)
-                        cnt_bay1 = int(np.count_nonzero(m_y & (u_pts_p >= 0.30) & (u_pts_p < 0.76)))
-                        cnt_bay2 = int(np.count_nonzero(m_y & (u_pts_p >= 0.76) & (u_pts_p <= 1.26)))
-                    else:
-                        cnt_bay1, cnt_bay2 = 0, 0
-
-                    if park_east_s <= 0.36:
-                        if cnt_bay1 >= 3:
-                            park_votes_left_occ += 1
-                        if cnt_bay2 >= 3:
-                            park_votes_right_occ += 1
-
-                    # Bay 1 turn point = 0.27m (+0.17m arc -> 0.44m = dead center of Bay 1, all 4 wheels inside blue!)
-                    # Bay 2 turn point = 0.64m (+0.17m arc -> 0.81m = dead center of Bay 2, 13cm clear of right white line!)
-                    turn_left_s = 0.27
-                    turn_right_s = 0.64
-
-                    if park_chosen_bay is None and park_east_s >= turn_left_s - 0.03:
-                        left_occupied = (park_votes_left_occ > park_votes_right_occ) or (cnt_bay1 >= 3)
-                        park_chosen_bay = "right" if left_occupied else "left"
-                        print(
-                            f"[{el:.1f}s] ВЫБОР ПАРКОВКИ: {park_chosen_bay.upper()} "
-                            f"(s_east={park_east_s:.2f}m, votes B1={park_votes_left_occ} B2={park_votes_right_occ}, "
-                            f"live B1={cnt_bay1} B2={cnt_bay2})",
-                            flush=True,
-                        )
-
-                    target_turn_s = turn_left_s if park_chosen_bay == "left" else turn_right_s
-                    if park_chosen_bay is not None and park_east_s >= target_turn_s:
-                        if park_chosen_bay == "left" and cnt_bay1 >= 3:
-                            print(f"[{el:.1f}s] В 1-й клетке препятствие ({cnt_bay1}т) -> едем во 2-ю (ПРАВУЮ)!", flush=True)
-                            park_chosen_bay = "right"
-                        else:
-                            park_exit_u_east = park_east_s + 0.17
-                            print(
-                                f"[{el:.1f}s] ЗАЕЗД В {park_chosen_bay.upper()} СИНЮЮ КЛЕТКУ "
-                                f"(s_east={park_east_s:.2f}m, B1/B2={cnt_bay1}/{cnt_bay2})!",
-                                flush=True,
-                            )
-                            self.save_debug_image(
-                                bgr,
-                                dict(stage="PARK_PIVOT_IN", t=el, dist=dist, yaw_deg=yaw_deg,
-                                     err=0.0, v=0.0, w=0.0, front=min(9.99, d_bump), extra=park_chosen_bay),
-                                [], [], [], tag="park_pivot_in",
-                            )
-                            stage = "PARK_PIVOT_IN"
-                            stage_s = 0.0
-                            continue
-
-                    # Drive dead straight east along lane via gyro
-                    err_raw, pl, pr, pc = detect_lane_road(bgr, self.cfg, straight_mode=True)
-                    vis_term = 0.0
-                    if err_raw is not None and len(pr) >= 1 and len(pl) >= 1:
-                        err_f = 0.4 * err_raw + 0.6 * (0.0 if err_f is None else err_f)
-                        vis_term = 0.22 * max(-0.10, min(0.10, err_f))
-                    w_cmd = max(-0.22, min(0.22, -1.35 * yaw_rel + vis_term))
-                    v_cmd = self.cfg["speed_straight"]
-                    note = f"b={bfrac:.2f} B1/B2={cnt_bay1}/{cnt_bay2}"
-
-                # ================================================================
-                # STAGE 5C..5F: PARK_PIVOT_IN -> PARK_DRIVE_IN -> PAUSE >=2.3s -> REVERSE -> PIVOT_OUT
-                # ================================================================
-                elif stage == "PARK_PIVOT_IN":
-                    yaw_err = wrap(math.pi / 2.0 - yaw_rel)
-                    if abs(yaw_err) < 0.09 or yaw_rel >= math.pi / 2.0 - 0.06:
-                        print(f"[{el:.1f}s] Повернули на Север (yaw={yaw_deg:+.1f}d) -> заезжаем в клетку!", flush=True)
-                        stage = "PARK_DRIVE_IN"
-                        park_drive_s = 0.0
-                        stage_s = 0.0
-                        continue
-                    v_cmd = self.cfg["park_pivot_v"]
-                    w_cmd = self.cfg["park_pivot_w"]
-                    note = f"to+90d"
-
-                elif stage == "PARK_DRIVE_IN":
-                    park_drive_s += ds
-                    d_front_bay, _ = corridor_distance(pts, 0.16, min_points=3, x_min=0.08, x_max=1.5)
-                    # Double-check: if we turned into LEFT bay and see boxes right in front (<0.85m), abort to RIGHT bay!
-                    if park_chosen_bay == "left" and park_drive_s < 0.14 and d_front_bay < 0.85:
-                        print(
-                            f"[{el:.1f}s] В ЛЕВОЙ клетке впереди коробка ({d_front_bay:.2f}м) -> "
-                            f"отменяем, возвращаемся на полосу и едем к ПРАВОЙ!",
-                            flush=True,
-                        )
-                        park_chosen_bay = "right"
-                        park_abort_to_right = True
-                        stage = "PARK_PIVOT_OUT"
-                        stage_s = 0.0
-                        continue
-                    if park_drive_s >= self.cfg["park_entry_dist"] or d_front_bay <= self.cfg["park_front_stop_m"]:
-                        why = f"d_in={park_drive_s:.2f}m" if park_drive_s >= self.cfg["park_entry_dist"] else f"lidar={d_front_bay:.2f}m"
-                        print(f"[{el:.1f}s] В КЛЕТКЕ ПАРКОВКИ ({why}) -> ПАУЗА {self.cfg['park_pause_s']} с в Hold!", flush=True)
-                        self.save_debug_image(
-                            bgr,
-                            dict(stage="PARKED", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=0.0, v=0.0, w=0.0, front=min(9.99, d_front_bay), extra=why),
-                            [], [], [], tag="parked",
-                        )
-                        enabled = False
-                        self.pause_in_hold(self.cfg["park_pause_s"], "Парковка")
-                        if args.stop_after == "parking":
-                            break
-                        self.engage_guided()
-                        enabled = True
-                        stage = "PARK_REVERSE"
-                        stage_s = 0.0
-                        od_r = self.last["/odom"][1]
-                        prev_x, prev_y = od_r.pose.pose.position.x, od_r.pose.pose.position.y
-                        print(f"[{clock() - t0:.1f}s] ЗАДНИЙ ХОД С ПАРКОВКИ (гиростабилизация +90d)!", flush=True)
-                        continue
-                    v_cmd = 0.085
-                    w_cmd = max(-0.25, min(0.25, 1.35 * wrap(math.pi / 2.0 - yaw_rel)))
-                    note = f"in={park_drive_s:.2f}m"
-
-                elif stage == "PARK_REVERSE":
-                    # Gyro-stabilized reverse back onto the eastbound lane
-                    rev_target = max(0.48, park_drive_s + 0.12)
-                    if stage_s >= rev_target:
-                        print(f"[{el:.1f}s] Выехали задом на полосу (s_rev={stage_s:.2f}m, yaw={yaw_deg:+.1f}d) -> поворот на Восток!", flush=True)
-                        stage = "PARK_PIVOT_OUT"
-                        stage_s = 0.0
-                        continue
-                    v_cmd = self.cfg["park_reverse_v"]
-                    w_cmd = max(
-                        -0.30,
-                        min(0.30, self.cfg["park_reverse_k_yaw"] * wrap(math.pi / 2.0 - yaw_rel)),
-                    )
-                    note = f"rev={stage_s:.2f}/{rev_target:.2f}"
-
-                elif stage == "PARK_PIVOT_OUT":
-                    yaw_err = wrap(0.0 - yaw_rel)
-                    if abs(yaw_err) < 0.10 or yaw_rel <= 0.08:
-                        if park_abort_to_right:
-                            park_abort_to_right = False
-                            # Account for eastward arc traveled during pivot-in + pivot-out (~0.32m) so we don't overshoot Bay 2!
-                            park_east_s += 0.32
-                            print(f"[{el:.1f}s] Вернулись на полосу (yaw={yaw_deg:+.1f}d, s_east={park_east_s:.2f}m) -> в ПРАВУЮ клетку!", flush=True)
-                            stage = "PARK_SEARCH"
-                            stage_s = 0.0
-                            continue
-                        print(f"[{el:.1f}s] ПАРКОВКА ЗАВЕРШЕНА (yaw={yaw_deg:+.1f}d) -> INNER_TO_GATE!", flush=True)
-                        self.save_debug_image(
-                            bgr,
-                            dict(stage="PARK_EXIT_OK", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=0.0, v=0.0, w=0.0, front=min(9.99, d_bump), extra="to_gate"),
-                            [], [], [], tag="park_exit",
-                        )
-                        stage = "INNER_TO_GATE"
-                        stage_s = 0.0
-                        err_f = None
-                        blind_since = None
-                        gate_seen_east_to_west = False
-                        continue
-                    v_cmd = self.cfg["park_pivot_v"]
-                    w_cmd = -self.cfg["park_pivot_w"]
-                    note = "to0d"
-
-                # ================================================================
-                # STAGE 6: INNER_TO_GATE (180-deg right hairpin -> 40cm lane -> gate stop & wait)
-                # ================================================================
-                elif stage == "INNER_TO_GATE":
-                    westbound = abs(wrap(yaw_rel - math.pi)) < 0.42
-                    if westbound and stage_s >= 1.2:
-                        gate_seen_east_to_west = True
-
-                    red_px, red_cols = detect_gate_bar(bgr, self.cfg)
-                    hit_wl, wfrac, wrows = detect_white_stopline(bgr, self.cfg)
-                    d_gate_arm, _ = corridor_distance(pts, 0.065, min_points=2, x_min=0.06, x_max=0.60)
-                    note = f"r={red_px} wl={wrows} ga={min(9.9, d_gate_arm):.2f}"
-
-                    if gate_seen_east_to_west and stage_s >= self.cfg["gate_min_s_after_park"] and westbound:
-                        # Stop ONLY right at the white stop-line OR within 0.38m of the lowered wooden gate bar
-                        should_stop = hit_wl or (d_gate_arm <= 0.38)
-                        if should_stop:
-                            why = f"stopline(rows={wrows})" if hit_wl else f"gate_lidar({d_gate_arm:.2f}m)"
-                            print(
-                                f"[{el:.1f}s] СТОП ПЕРЕД ШЛАГБАУМОМ ({why}, ga={min(9.99, d_gate_arm):.2f}m, r={red_px}) -> ЖДЁМ ПОДНЯТИЯ!",
-                                flush=True,
-                            )
-                            self.save_debug_image(
-                                bgr,
-                                dict(stage="GATE_STOP", t=el, dist=dist, yaw_deg=yaw_deg,
-                                     err=err_f or 0.0, v=0.0, w=0.0, front=min(9.99, d_gate_arm), extra=f"ga={min(9.9, d_gate_arm):.2f}"),
-                                [], [], [], tag="gate_stop",
-                            )
-                            enabled = False
-                            self.call(self.enable, SetBool.Request(data=False), 1.0)
-                            self.spin(1.8, lambda: self.last["/ap/status"][1].mode == 4)
-                            require(self.last["/ap/status"][1].mode == 4, "Hold у шлагбаума не подтверждён")
-
-                            # Wait in Hold for wooden gate arm to lift above the near-field lidar box [0.06..0.58m]
-                            t_gw = clock()
-                            pts_g0 = scan_points_robot(self.last["/scan"][1], self.cfg["laser_x_offset"])
-                            ga0, _ = corridor_distance(pts_g0, 0.065, min_points=2, x_min=0.06, x_max=0.58)
-                            saw_closed_arm = (ga0 <= 0.56)
-                            max_red = min(1800, red_px)
-                            open_streak = 0
-                            last_glog = t_gw
-                            while clock() - t_gw < self.cfg["gate_wait_timeout_s"]:
-                                self.spin(0.10)
-                                bgr_g = self.bgr_from_msg(self.last["/camera/image_raw"][1])
-                                pts_g = scan_points_robot(self.last["/scan"][1], self.cfg["laser_x_offset"])
-                                ga_now, _ = corridor_distance(pts_g, 0.065, min_points=2, x_min=0.06, x_max=0.58)
-                                if ga_now <= 0.56:
-                                    saw_closed_arm = True
-                                rpx, _ = detect_gate_bar(bgr_g, self.cfg)
-                                if rpx < 2000:
-                                    max_red = max(max_red, rpx)
-
-                                lidar_clear = (ga_now > 0.58)
-                                if saw_closed_arm:
-                                    is_open_now = lidar_clear
-                                else:
-                                    closed_ref = max(max_red, self.cfg["gate_red_closed_px"])
-                                    open_thresh = max(100, int(0.42 * closed_ref)) if max_red >= 450 else 90
-                                    is_open_now = lidar_clear and (rpx <= open_thresh or max_red < 250)
-
-                                if (clock() - t_gw) >= 1.4 and is_open_now:
-                                    open_streak += 1
-                                else:
-                                    open_streak = 0
-                                if clock() - last_glog >= 1.5:
-                                    last_glog = clock()
-                                    print(
-                                        f"  жду шлагбаум... t={clock() - t_gw:.1f}s lidar_arm={min(9.99, ga_now):.2f}m "
-                                        f"(saw_closed={saw_closed_arm}) red_px={rpx} streak={open_streak}",
-                                        flush=True,
-                                    )
-                                if open_streak >= 4:
-                                    print(
-                                        f"[{clock() - t0:.1f}s] ШЛАГБАУМ ОТКРЫТ (lidar={min(9.99, ga_now):.2f}m, red={rpx})! ЕДЕМ К ФИНИШУ!",
-                                        flush=True,
-                                    )
-                                    self.save_debug_image(
-                                        bgr_g,
-                                        dict(stage="GATE_OPEN", t=clock() - t0, dist=dist, yaw_deg=yaw_deg,
-                                             err=0.0, v=0.0, w=0.0, front=min(9.99, ga_now), extra=f"ga={min(9.9, ga_now):.2f}"),
-                                        [], [], [], tag="gate_open",
-                                    )
-                                    break
-                            else:
-                                print("Тайм-аут ожидания шлагбаума — завершаем безопасно.", flush=True)
-                                break
-
-                            if args.stop_after == "gate":
-                                break
-                            # Align heading tightly along the westbound gate corridor (+/-7 deg) so we never drift into the post
-                            od_g = self.last["/odom"][1]
-                            cur_yaw_rel = wrap(yaw_from_odom(od_g) - yaw0)
-                            gate_pass_yaw = wrap(math.pi + max(-0.12, min(0.12, wrap(cur_yaw_rel - math.pi))))
-                            self.engage_guided()
-                            enabled = True
-                            stage = "TO_FINISH"
-                            stage_s = 0.0
-                            finish_east_s = 0.0
-                            finish_seen_s = None
-                            err_f = None
-                            blind_since = None
-                            od_r = self.last["/odom"][1]
-                            prev_x, prev_y = od_r.pose.pose.position.x, od_r.pose.pose.position.y
-                            continue
-
-                    # Drive straight east past the remaining parking bay before entering the 180-deg right hairpin!
-                    straight_clear_m = max(0.12, 1.08 - park_exit_u_east)
-                    if stage_s < straight_clear_m:
-                        w_cmd = max(-0.18, min(0.18, -1.35 * yaw_rel))
-                        v_cmd = self.cfg["speed_straight"]
-                        note = f"clear_park {stage_s:.2f}/{straight_clear_m:.2f}"
-                    else:
-                        l_scale = self.cfg["gate_lane_scale"] if gate_seen_east_to_west else 0.76
-                        err_raw, pl, pr, pc = detect_lane_road(bgr, self.cfg, straight_mode=False, lane_scale=l_scale)
-                        if err_raw is None:
-                            if not gate_seen_east_to_west:
-                                # Inside 180-deg RIGHT hairpin to gate: if blind, keep turning RIGHT around inner white tip
-                                v_cmd = self.cfg["speed_turn_sharp"]
-                                w_cmd = -0.28
-                            else:
-                                v_cmd, w_cmd, err_f, blind_since, blind_yaw, stop_blind = self._handle_blind(
-                                    now_t, el, dist, yaw_rel, yaw_deg, err_f, blind_since, blind_yaw, bgr, d_bump
-                                )
-                                if stop_blind:
-                                    break
-                        else:
-                            blind_since = None
-                            if not gate_seen_east_to_west:
-                                # Prevent crossing the left yellow line into the adjacent zig-zag lane!
-                                err_raw = min(0.06, err_raw)
-                            err_f = err_raw if err_f is None else (
-                                self.cfg["err_alpha"] * err_raw + (1.0 - self.cfg["err_alpha"]) * err_f
-                            )
-                            w_cmd = max(
-                                -self.cfg["max_turn"],
-                                min(self.cfg["max_turn"], self.cfg["kp_curve"] * err_f - self.cfg["kd_gyro"] * w_odom),
-                            )
-                            if not gate_seen_east_to_west:
-                                # Enforce right-hand hairpin progression (0 deg -> -90 deg -> -180 deg)
-                                w_cmd = min(0.04, w_cmd)
-                                if -145.0 < yaw_deg < -15.0:
-                                    w_cmd = min(-0.09, w_cmd)
-                            v_cmd = self.compute_curve_speed(abs(err_f))
-
-                # ================================================================
-                # STAGE 7: TO_FINISH (pass gate -> 2nd hairpin left -> checkered finish -> stop!)
-                # ================================================================
-                elif stage == "TO_FINISH":
-                    eastbound = abs(wrap(yaw_rel - 0.0)) < 0.35
-                    if stage_s >= self.cfg["finish_min_s_after_gate"] and eastbound:
-                        finish_east_s += ds
-                        hit_f, gfrac, crows = detect_finish_line(bgr, self.cfg)
-                        note = f"fin g={gfrac:.2f} c={crows}"
-                        if finish_seen_s is None and hit_f:
-                            finish_seen_s = finish_east_s
-                            print(
-                                f"[{el:.1f}s] ВИЖУ ФИНИШНЫЙ СТВОР (g={gfrac:.2f}, c={crows}) -> "
-                                f"докат +{self.cfg['finish_roll_in_m']:.2f}m!",
-                                flush=True,
-                            )
-                        rolled_fin = (
-                            finish_seen_s is not None
-                            and (finish_east_s - finish_seen_s) >= self.cfg["finish_roll_in_m"]
-                        )
-                        if rolled_fin or finish_east_s >= self.cfg["finish_fallback_east_m"]:
-                            why = "rolled_finish" if rolled_fin else "fallback_east"
-                            print(
-                                f"[{el:.1f}s] ФИНИШ! ПОЛНЫЙ КРУГ ЗАВЕРШЁН ({why}, dist={dist:.2f}m, t={el:.1f}s)!",
-                                flush=True,
-                            )
-                            self.save_debug_image(
-                                bgr,
-                                dict(stage="FINISH_WIN", t=el, dist=dist, yaw_deg=yaw_deg,
-                                     err=0.0, v=0.0, w=0.0, front=min(9.99, d_bump), extra=why),
-                                [], [], [], tag="finish_win",
-                            )
-                            break
-
-                    if stage_s < 0.62:
-                        # Drive straight through the open barrier gate + gentle lidar side-post centering
-                        blind_since = None
-                        err_f = 0.0
-                        post_push = 0.0
-                        near_post = detect_nearest_box_cluster(pts, x_min=0.04, x_max=0.38, half_y=0.17, min_points=3)
-                        if near_post is not None:
-                            _, npy, _ = near_post
-                            if abs(npy) < 0.16:
-                                post_push = (1.0 if npy < 0.0 else -1.0) * 0.12
-                        w_cmd = max(-0.20, min(0.20, 1.35 * wrap(gate_pass_yaw - yaw_rel) + post_push))
-                        v_cmd = self.cfg["speed_straight"]
-                        note = f"gate_pass s={stage_s:.2f}"
-                    else:
-                        l_scale = self.cfg["gate_lane_scale"] if stage_s < 1.2 else 0.88
-                        err_raw, pl, pr, pc = detect_lane_road(bgr, self.cfg, straight_mode=False, lane_scale=l_scale)
-                        if err_raw is None:
-                            if not eastbound and stage_s >= 0.90:
-                                # Inside 2nd (LEFT) hairpin around yellow tip toward finish
-                                v_cmd = self.cfg["speed_turn_sharp"]
-                                w_cmd = 0.28
-                            else:
-                                v_cmd, w_cmd, err_f, blind_since, blind_yaw, stop_blind = self._handle_blind(
-                                    now_t, el, dist, yaw_rel, yaw_deg, err_f, blind_since, blind_yaw, bgr, d_bump
-                                )
-                                if stop_blind:
-                                    break
-                        else:
-                            blind_since = None
-                            err_f = err_raw if err_f is None else (
-                                self.cfg["err_alpha"] * err_raw + (1.0 - self.cfg["err_alpha"]) * err_f
-                            )
-                            w_cmd = max(
-                                -self.cfg["max_turn"],
-                                min(self.cfg["max_turn"], self.cfg["kp_curve"] * err_f - self.cfg["kd_gyro"] * w_odom),
-                            )
-                            if not eastbound and stage_s >= 1.15:
-                                # Keep turning LEFT around the 2nd hairpin (-180 -> -90 -> 0 deg) without drifting right
-                                w_cmd = max(-0.06, w_cmd)
-                            v_cmd = self.compute_curve_speed(abs(err_f))
-
-                # ================================================================
                 # Anti-stall boost (prevents sitting still in tight zig-zag / hairpins)
                 # ================================================================
-                if stage in ("BUMPS_ZIGZAG", "TO_PARKING", "INNER_TO_GATE", "TO_FINISH", "SLALOM_BOXES"):
+                if stage in ("BUMPS_ZIGZAG", "TO_PARKING", "SLALOM_BOXES"):
                     if v_cmd > 0.02 and abs(v_odom) < 0.012 and abs(w_odom) < 0.045:
                         if stall_since is None:
                             stall_since = now_t
@@ -1304,6 +905,119 @@ class FullMissionNode:
             self.stop_final(enabled)
             self.close_logs()
 
+    def save_sample(self, scan, frame, index):
+        """Small replay sample for the new section. JPEG has no overlay."""
+        path = self.run_dir / f"sample_{index:05d}"
+        ok, data = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        require(ok, "JPEG encoding failed")
+        np.savez(path, jpeg=data, ranges=np.asarray(scan.ranges, dtype=np.float32),
+                 angle_min=scan.angle_min, angle_increment=scan.angle_increment,
+                 range_min=scan.range_min, range_max=scan.range_max)
+
+    def run_navigation(self, start, args, yaw0, t0, distance):
+        """Single control loop for stations 5-7, including both Hold intervals.
+
+        The physical runtime releases control on a zero Twist. Disable once at
+        each stop and explicitly resume only after the decision to leave.
+        """
+        nav = Navigator(self.cfg, start)
+        previous = last_stage = None
+        holding = False
+        fresh = {}
+        sample = 0
+        last_sample = -1.
+        with (self.run_dir / "navigation.csv").open("w", newline="") as log:
+            writer = csv.writer(log)
+            writer.writerow("t stage bay x y yaw v w v_odom w_odom front rear camera scan sample note".split())
+            while clock() - t0 < args.max_time:
+                now = clock()
+                elapsed = now - t0
+                require(not cancelled, "Отмена оператором")
+                mode = 4 if holding else 15
+                require(self.state(mode, True, check_flying=not holding), f"Lost AP mode {mode} or Armed")
+                for topic in ("/odom", "/scan", "/camera/image_raw"):
+                    received, msg = self.last[topic]
+                    stamp = msg.header.stamp
+                    key = stamp.sec * 1_000_000_000 + stamp.nanosec
+                    if topic not in fresh or fresh[topic][0] < key:
+                        fresh[topic] = (key, received)
+                    require(now-fresh[topic][1] < .45, "Stale " + topic)
+                pose = self.last["/odom"][1].pose.pose
+                twist = self.last["/odom"][1].twist.twist
+                yaw = yaw_from_odom(self.last["/odom"][1])
+                x, y = pose.position.x, pose.position.y
+                travel = 0.
+                if previous is not None:
+                    px, py, a = previous
+                    mid = a + .5*wrap(yaw-a)
+                    require(math.hypot(x-px, y-py) < .12, "Odometry discontinuity")
+                    travel = (x-px)*math.cos(mid)+(y-py)*math.sin(mid)
+                previous = x, y, yaw
+                frame = self.bgr_from_msg(self.last["/camera/image_raw"][1])
+                camera_id, scan_id = fresh["/camera/image_raw"][0], fresh["/scan"][0]
+                still = holding and abs(twist.linear.x)<.018 and abs(twist.angular.z)<.05
+                try:
+                    scan = Scan(self.last["/scan"][1], self.cfg["laser_x_offset"])
+                    v, w = nav.tick(now, travel, wrap(yaw-yaw0), scan, frame, scan_id, camera_id, still)
+                except Stop as exc:
+                    if not holding:
+                        self.cmd(0., 0.)
+                    self.save_sample(self.last["/scan"][1], frame, sample)
+                    reason = f"{nav.stage} x={nav.x:.2f} y={nav.y:.2f} {exc} {nav.note}"
+                    (self.run_dir / "stop.txt").write_text(reason)
+                    raise RuntimeError(reason) from exc
+
+                stop = ((args.stop_after == "parking" and nav.stage == "REVERSE")
+                        or (args.stop_after == "exit" and nav.stage == "GATE")
+                        or (args.stop_after == "gate_stop" and nav.stage == "WAIT_GATE")
+                        or (args.stop_after == "gate" and nav.stage == "FINISH")
+                        or nav.stage == "DONE")
+                if stop:
+                    v = w = 0.
+                if v == 0. and w == 0.:
+                    if not holding:
+                        reply = self.call(self.enable, SetBool.Request(data=False), 1.)
+                        require(reply.success, reply.message)
+                        self.spin(1.8, lambda: self.state(4, True, now, check_flying=False))
+                        require(self.state(4, True, now, check_flying=False), "Hold не подтверждён")
+                        holding = True
+                elif holding:
+                    require(self.state(4, True, check_flying=False), "Lost Hold")
+                    self.engage_guided()
+                    holding = False
+                    # Service calls take time. Validate a fresh sample before moving.
+                    nav.last_motion = None
+                    continue
+                else:
+                    self.cmd(v, w)
+
+                note = f"B{nav.chosen} x={nav.x:.2f} y={nav.y:.2f} {nav.note}"
+                capture = elapsed - last_sample >= .22 or nav.stage != last_stage
+                if capture:
+                    self.save_sample(self.last["/scan"][1], frame, sample)
+                    last_sample = elapsed
+                    sample += 1
+                writer.writerow([elapsed, nav.stage, nav.chosen, nav.x, nav.y, nav.yaw, v, w,
+                                 twist.linear.x, twist.angular.z, nav.front, scan.bumper(True),
+                                 camera_id, scan_id, sample-1 if capture else "", nav.note])
+                info = dict(stage=nav.stage, t=elapsed, dist=distance+nav.total,
+                            yaw_deg=math.degrees(nav.yaw), err=nav.err or 0.,
+                            v=v, w=w, front=nav.front, extra=note)
+                self.csv_writer.writerow([elapsed, nav.stage, distance+nav.total, nav.s,
+                                          info["yaw_deg"], nav.err, nav.err, v, w,
+                                          twist.linear.x, twist.angular.z, "", "", nav.front, note])
+                if nav.stage != last_stage:
+                    print(f"[{elapsed:.1f}s] {nav.stage} {note}", flush=True)
+                    log.flush()
+                    self.csv_file.flush()
+                self.save_debug_image(frame, info, [], [], [], tag=nav.stage if nav.stage != last_stage else None)
+                last_stage = nav.stage
+                if stop:
+                    print(f"Остановлено в Hold, этап {nav.stage}", flush=True)
+                    return
+                self.spin(.075)
+            raise RuntimeError(f"Лимит времени, этап {nav.stage}")
+
     def _handle_blind(self, now_t, el, dist, yaw_rel, yaw_deg, err_f, blind_since, blind_yaw, bgr, d_bump):
         if blind_since is None:
             blind_since = now_t
@@ -1331,13 +1045,27 @@ class FullMissionNode:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--record", action="store_true", help="Record full ROS bag inside the isolated namespace")
     ap.add_argument("--wait-light", action="store_true")
-    ap.add_argument("--start-stage", choices=("sprint", "bumps", "slalom", "to_parking", "parking", "gate", "finish"), default="sprint")
-    ap.add_argument("--stop-after", choices=("stripes", "boxes_detect", "slalom", "parking", "gate", "finish"), default="finish")
+    ap.add_argument("--start-stage", choices=("sprint", "bumps", "slalom", "to_parking", "parking", "exit", "gate", "finish"), default="sprint")
+    ap.add_argument("--stop-after", choices=("stripes", "boxes_detect", "slalom", "parking", "exit", "gate_stop", "gate", "finish"), default="finish")
     ap.add_argument("--skip-parking", action="store_true")
     ap.add_argument("--max-time", type=float, default=240.0)
     args = ap.parse_args()
 
+    order = {"sprint":0, "bumps":1, "slalom":2, "to_parking":3, "parking":4, "exit":5, "gate":6, "finish":7}
+    end = {"stripes":0, "boxes_detect":1, "slalom":2, "parking":4, "exit":5, "gate_stop":6, "gate":6, "finish":7}
+    require(order[args.start_stage] <= end[args.stop_after], "Конечный этап раньше начального")
+    require(not args.skip_parking or (order[args.start_stage] <= 3 and end[args.stop_after] >= 6),
+            "Несовместимо с --skip-parking")
+    require(args.dry_run or args.start_stage != "sprint" or args.wait_light, "Нужен --wait-light")
+    require(socket.if_nameindex() == [(1, "lo")], "Запускайте через run_full.sh")
+    require(0 < args.max_time <= 240., "Лимит времени 0 < t <= 240")
+    require(not (args.dry_run and args.record), "Запись полного заезда несовместима с --dry-run")
+    if args.record:
+        import shutil
+        require(shutil.which("ros2") and shutil.disk_usage(".").free > 6_000_000_000,
+                "Нужны ros2 и 6 ГБ для записи")
     cfg = yaml.safe_load(Path("params.yaml").read_text())
     require(socket.gethostname() == "orangepi5" and os.environ["ROS_DOMAIN_ID"] == "23", "Expected isolated robot 00")
 
@@ -1345,10 +1073,11 @@ def main():
     runs_root.mkdir(exist_ok=True)
     stamp_str = time.strftime("%Y%m%d_%H%M%S") + ("_dry" if args.dry_run else "")
     run_dir = (runs_root / f"run_{stamp_str}").resolve()
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "params.yaml").write_text(Path("params.yaml").read_text())
     latest = runs_root / "latest"
     try:
-        if latest.is_symlink() or latest.exists():
+        if latest.is_symlink():
             latest.unlink()
         latest.symlink_to(run_dir.name)
     except Exception:
@@ -1370,10 +1099,21 @@ def main():
         start("runtime", sys.executable, "-Bu", "runtime_fast.py",
               "--ros-args", "-p", "ap_estimator_verified:=true",
               "-p", "max_linear_speed:=0.35", "-p", "max_angular_speed:=0.42")
+        if args.record:
+            recorder = stack.enter_context(process("mission-bag", [
+                "ros2", "bag", "record", "-o", str(run_dir / "bag"), "--topics",
+                "/scan", "/camera/image_raw", "/odom", "/cmd_vel", "/ap/status",
+            ]))
+            time.sleep(1.5)
+            require(recorder.poll() is None, "ros2 bag record failed")
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
         node = FullMissionNode(cfg, run_dir)
         try:
             node.run(args)
+        except Exception as e:
+            if not (run_dir / "stop.txt").exists():
+                (run_dir / "stop.txt").write_text(str(e))
+            raise
         finally:
             node.close_logs()
             node.n.destroy_node()

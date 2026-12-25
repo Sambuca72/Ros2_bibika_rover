@@ -1,28 +1,61 @@
-# Real-Track Controller (`track_real`) — AutoRace 2026 Robot 00
+# Robot 00 · парковка, шлагбаум и финиш
 
-Autonomous 7-station controller deployed on Orange Pi 5 (`~/bibika-00-a0b11d1/track_real/`).
+Тестовая ветка `feat/parking-recovery` от `real-track` (`188c59f`). Управление от светофора до выхода на парковочную прямую оставлено прежним. Результаты на модели и ограничения описаны в [разборе](AUDIT.md).
 
-## Files
-- `mission_full.py` — full 7-station state machine (traffic light, sprint & 5-stripe brake, speed bumps & zig-zag, lidar Follow-the-Gap slalom around 3 boxes, front-in parking + reverse exit, barrier gate stop/wait/pass via lidar + camera, finish line stop).
-- `params.yaml` — tuned parameters for all 7 stations, vision ROIs, lidar geometry, speeds, and logging.
-- `vision_track.py` — glare-proof road-corridor tracker, 5 stripes, green traffic light, blue parking bay, white stop-line, red gate bar, and checkered/green finish detectors.
-- `runtime_fast.py` — thin wrapper around `robocar_runtime.runtime.Runtime` raising speed limits (`max_v=0.35 m/s`, `max_w=0.42 rad/s`) while keeping all watchdogs and `Hold=4` safety checks intact.
+## Подготовка на Orange Pi
 
-## CLI Options (`mission_full.py`)
+Используйте ту же плату и уже собранные драйверы. Команды ниже создают отдельную копию. Старая папка запуска остаётся на месте. Если стенд установлен в другом месте, поменяйте только `BASE`.
+
 ```bash
-# Full run waiting for green traffic light (240 s cap)
-bash ./run_full.sh --wait-light --max-time 240.0
-
-# Dry-run stationary check (no arming)
-bash ./run_full.sh --dry-run
-
-# Start from a specific stage
-bash ./run_full.sh --start-stage {sprint,bumps,slalom,to_parking,parking,gate,finish}
-
-# Stop after a specific stage
-bash ./run_full.sh --stop-after {stripes,boxes_detect,slalom,parking,gate,finish}
+(
+  set -e
+  BASE="$HOME/bibika-00-a0b11d1"
+  test -r "$BASE/bibika/inspect_ap.py"
+  test -r "$BASE/sensors/install/local_setup.bash"
+  git clone -b feat/parking-recovery --single-branch https://github.com/Sambuca72/Ros2_bibika_rover.git "$HOME/race-parking"
+  cd "$HOME/race-parking"
+  ln -s "$BASE/bibika" bibika
+  ln -s "$BASE/sensors" sensors
+  git log -1 --oneline
+  cd track_real
+  python3 -m unittest -q
+)
 ```
 
-## Notes
-- `run_full.sh` runs `mission_full.py` inside the isolated `unshare -Urnm` namespace with `ROS_DOMAIN_ID=23`.
-- Before running on the physical track: confirm stationary `Hold, Disarmed` and solid red `Safety` switch.
+Скрипт ожидает хост `orangepi5`, ROS 2 Lyrical, модули Python `cv2`, `numpy`, `yaml`, права на камеру и два последовательных порта. Если на плате нет интернета, перенесите каталог ветки с ноутбука в новую папку и сделайте те же две ссылки на плате. Не заменяйте рабочие `bibika`, `sensors` и `track_real`.
+
+## Первый замер
+
+1. Освободите трассу и пространство позади машины. Проверьте Hold, Disarmed, включённую блокировку Safety и доступ к аварийной остановке. Только один оператор управляет роботом. Не запускайте тест с колёсами в руках.
+2. Поставьте робота по центру парковочной прямой, носом по ходу движения. Синие места слева. От ведущей оси до центра ближнего места вдоль дороги около 40 см. В одной клетке должен стоять штатный высокий маркер.
+3. Проверьте выбор без движения.
+
+```bash
+cd "$HOME/race-parking/track_real"
+bash run_full.sh --dry-run
+```
+
+`bay=1` означает свободное ближнее место, `bay=2` дальнее. Первые несколько кадров с `bay=0` нормальны. Важен итог «ПАРКОВКА». Переставьте маркер и повторите. Если место перепутано или не подтверждено, сохраните обе папки из `runs/` и не запускайте движение. Сообщение DRY-RUN OK само по себе подтверждает только чтение датчиков.
+
+4. Перед каждым движением соблюдайте штатную процедуру Safety и PreArm на стенде. Команды ниже запускайте **по одной**, после каждой проверяйте Hold и Disarmed и заново ставьте робота на указанную точку. С `--start-stage` робот трогается без сигнала светофора.
+
+| Старт | Команда | Где остановится |
+|---|---|---|
+| Парковочная прямая | `bash run_full.sh --start-stage parking --stop-after exit` | На дороге после выезда и захвата полосы |
+| Там же, маркер в другой клетке | `bash run_full.sh --start-stage parking --stop-after gate_stop` | До стоп-линии шлагбаума |
+| Там же, со штатно опущенной стрелой | `bash run_full.sh --start-stage parking` | За финишем. После полной остановки перед стрелой судья ждёт 3–4 с и поднимает её |
+| На стартовой линии | `bash run_full.sh --wait-light --record` | Полный круг с ожиданием зелёного и записью ROS |
+
+Для короткого замера `--stop-after parking` завершает тест внутри места. `--stop-after gate` ждёт открытия без проезда. `--start-stage exit` начинается на прямой рядом с центром второй клетки, `gate` на узкой прямой примерно за 65 см до стоп-линии, `finish` за 15 см до той же линии с уже поднятой стрелой. В последних двух случаях нос направлен к шлагбауму. Для проверки перехода от коробок есть `--start-stage to_parking` сразу после стройки.
+
+При остановке по ошибке сначала проверьте физическую остановку, Hold, Disarmed и Safety. Если остановка не подтверждена, используйте аварийный останов стенда. Не продолжайте движение из произвольной точки, для каждого этапа важна начальная поза.
+
+## Что сохранить
+
+В `runs/latest/` лежит последний запуск. Для сравнения двух попыток нужны обе папки `runs/run_*`, идентификатор коммита, занятое место и по возможности видео сбоку. Ничего не отправляется автоматически.
+
+- `navigation.csv` содержит этап, выбранную клетку, локальную позу, команды, фактические скорости, дистанции впереди и сзади, метки времени датчиков и номер образца. Оси в метрах, угол в радианах. Первые два столбца `telemetry.csv` дают время и этап всего заезда.
+- `sample_*.npz` содержит JPEG без наложений и исходные дальности с угловыми параметрами. После начала поиска запись идёт примерно четыре раза в секунду и при смене этапа. Есть отдельные кадры с подписями, копия параметров и при ошибке навигации `stop.txt`.
+- `--record` добавляет полную запись ROS в `bag/` в том же изолированном окружении. Нужны ros2 bag и минимум 6 ГБ свободного места. После заезда проверьте `ros2 bag info runs/latest/bag`. Без флага остаются обычные диагностические файлы.
+
+Для возврата к прежней версии после остановки используйте прежний каталог стенда. Ветки не требуется переключать.

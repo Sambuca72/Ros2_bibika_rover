@@ -45,12 +45,14 @@ def detect_blue_parking(bgr, cfg):
     b = patch[:, :, 0].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
     bm = (
-        (b - r >= 48)
-        & (b >= 115)
-        & (hsv[:, :, 0] >= 98)
-        & (hsv[:, :, 0] <= 125)
-        & (hsv[:, :, 1] >= 100)
+        (b - r >= 27)
+        & (b >= 65)
+        & (hsv[:, :, 0] >= 92)
+        & (hsv[:, :, 0] <= 132)
+        & (hsv[:, :, 1] >= 65)
     )
+    # Reject tiny blue reflections. Require a contiguous patch, not a single hue.
+    bm = cv2.morphologyEx(bm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     frac = float(np.count_nonzero(bm)) / float(bm.size)
     return frac >= cfg["park_blue_min_frac"], frac
 
@@ -61,13 +63,15 @@ def detect_white_stopline(bgr, cfg):
     patch = bgr[y0:y1, x0:x1]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     # Bright low-saturation white pixels
-    wm = (hsv[:, :, 2] >= 182) & (hsv[:, :, 1] <= 55)
+    floor = float(np.median(bgr[355:470:5, 220:420:5, 2]))
+    wm = (hsv[:, :, 2] >= max(125, min(182, floor+65))) & (hsv[:, :, 1] <= 65)
     # Require contiguous horizontal runs >= 75 px wide in at least 4 rows
     # (filters out thin vertical/diagonal lane borders on left/right edges)
-    row_counts = np.count_nonzero(wm, axis=1)
+    horizontal = cv2.morphologyEx(wm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, 75), np.uint8))
+    row_counts = np.count_nonzero(horizontal, axis=1)
     wide_rows = int(np.count_nonzero(row_counts >= 75))
     frac = float(np.count_nonzero(wm)) / float(wm.size)
-    hit = wide_rows >= 4 and frac >= 0.04
+    hit = wide_rows >= 4 and 0.04 <= frac < .85
     return hit, frac, wide_rows
 
 
@@ -84,10 +88,10 @@ def detect_gate_bar(bgr, cfg):
     v = hsv[:, :, 2]
     rm = (
         ((h <= 12) | (h >= 166))
-        & (s >= 100)
-        & (v >= 85)
-        & (r - g >= 40)
-        & (r - b >= 40)
+        & (s >= 84)
+        & (v >= 50)
+        & (r - g >= 30)
+        & (r - b >= 30)
     )
     red_px = int(np.count_nonzero(rm))
     # Also check how widely spread horizontally across center the red bar is
@@ -103,7 +107,8 @@ def detect_finish_line(bgr, cfg):
     b = patch[:, :, 0].astype(np.int16)
     g = patch[:, :, 1].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
-    gm = (g - r >= 12) & (g >= 122) & (b >= 115) & (r <= 152)
+    gm = ((g - r >= 11) & (g >= 76) & (b >= 65) & (r <= 185)
+          & (abs(b-g) < 28) & (b-r >= 8))
     green_frac = float(np.count_nonzero(gm)) / float(gm.size)
 
     # 2) Checkered pattern: rows with >= 5 sharp horizontal brightness transitions (|diff| > 42)
@@ -113,8 +118,8 @@ def detect_finish_line(bgr, cfg):
     dx = np.abs(np.diff(smooth, axis=1))
     # Count strong edges spaced at least 12 px apart per row
     checker_rows = 0
-    for row in dx[::3]:
-        peaks = np.where(row > 26.0)[0]
+    for row in dx[::2]:
+        peaks = np.where(row > 20.0)[0]
         if peaks.size >= 4:
             # Count distinct clusters separated by >= 12 px
             clusters = 1 + int(np.count_nonzero(np.diff(peaks) >= 12))

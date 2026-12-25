@@ -73,35 +73,29 @@ slalom_bumper_half_y: 0.088
 
 # Stage 5: Front-in parking + >=2s pause + yaw-stabilized reverse exit
 park_min_s_after_slalom: 1.75
-park_blue_roi: [0, 275, 220, 395]
-park_blue_min_frac: 0.05
-park_left_turn_s_east: 0.24
-park_right_turn_s_east: 0.66
-park_left_turn_after_blue: 0.10
-park_bay_spacing: 0.42
+# Local frame at entry to the parking straight, +x along lane, +y toward bays.
+park_blue_roi: [0, 212, 210, 395]
+park_blue_min_frac: 0.025
+park_first_m: 0.40
+park_bay_spacing: 0.54
+park_depth_m: 0.77
 park_pivot_v: 0.055
 park_pivot_w: 0.32
-park_entry_dist: 0.46
 park_front_stop_m: 0.24
 park_pause_s: 2.30
 park_reverse_v: -0.085
-park_reverse_dist: 0.68
-park_reverse_k_yaw: 1.65
-
-# Stage 6: Inner hairpin & barrier gate (40 cm lane)
-gate_min_s_after_park: 2.15
-gate_lane_scale: 0.65
+rear_stop_m: 0.32
+# Two measured semicircles on AutoRace 2026, relative to the second bay.
+gate_turn_after_second_m: 1.34
+gate_radius_m: 0.465
+gate_line_after_turn_m: 1.28
+gate_lane_scale: 0.62
 gate_stopline_roi: [200, 320, 440, 430]
-gate_red_roi: [175, 225, 405, 355]
+gate_red_roi: [165, 145, 405, 355]
 gate_red_closed_px: 120
-gate_red_close_stop_px: 260
 gate_wait_timeout_s: 35.0
-
-# Stage 7: Second hairpin & finish line
-finish_min_s_after_gate: 2.10
-finish_roi: [160, 290, 480, 430]
-finish_roll_in_m: 0.50
-finish_fallback_east_m: 0.90
-
-# Logging
+finish_turn_after_line_m: 1.05
+finish_radius_m: 0.43
+finish_roi: [140, 247, 500, 430]
+finish_roll_in_m: 0.49
 image_log_period_s: 1.0
