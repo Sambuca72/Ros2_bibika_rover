@@ -2,8 +2,7 @@
 
 # Speeds (m/s) & turn limits (rad/s)
 # speed_sprint is used ONLY on the initial straight to the 5 yellow stripes
-speed_sprint: 0.32
-speed_bumps_straight: 0.16
+speed_sprint: 0.35
 speed_straight: 0.10
 speed_turn_mid: 0.075
 speed_turn_sharp: 0.062
@@ -34,17 +33,17 @@ road_red_max: 158
 stripes_roi: [180, 335, 460, 455]
 stripes_min_frac: 0.045
 stripes_min_rows: 6
-stripes_min_dist_m: 1.30
+stripes_min_dist_m: 2.14
 stripes_roll_in_m: 0.20
-stripes_fallback_dist_m: 2.50
-stripes_pause_s: 1.15
+stripes_fallback_dist_m: 2.72
+stripes_pause_s: 1.35
 
 # Traffic light (--wait-light)
-light_roi: [55, 145, 185, 240]
+light_roi: [55, 145, 218, 240]
 green_min_g: 145
 green_diff_r: 35
 green_diff_b: 25
-green_min_pixels: 2
+green_min_pixels: 4
 
 # Lidar geometry & emergency bumper
 laser_x_offset: -0.13
@@ -52,22 +51,13 @@ camera_timeout_s: 0.45
 bumper_stop_m: 0.24
 bumper_half_y: 0.125
 
-# Stage 4: Construction boxes slalom (Follow-the-Gap lidar + backup-pivot recovery)
+# Stage 4: alternating construction boxes, lidar-relative slalom
 boxes_min_s_after_m: 3.30
 boxes_detect_m: 0.78
 boxes_half_y: 0.25
 boxes_yaw_tol_rad: 0.22
-slalom_lat_amp: 0.165
 slalom_box_spacing: 0.49
 slalom_speed: 0.082
-slalom_turn_speed: 0.062
-slalom_max_turn: 0.36
-slalom_k_lat: 2.60
-slalom_k_yaw: 1.85
-slalom_repulse_y: 0.185
-slalom_recover_m: 0.145
-slalom_recover_back_m: 0.13
-slalom_recover_max: 3
 slalom_bumper_m: 0.095
 slalom_bumper_half_y: 0.088
 

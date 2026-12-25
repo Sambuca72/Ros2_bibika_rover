@@ -69,7 +69,7 @@ fi
 for tool in unshare ip mount flock fuser python3; do
     command -v "$tool" >/dev/null || fail "Не найдена команда $tool"
 done
-for path in mission_full.py params.yaml navigation.py runtime_fast.py vision_track.py \
+for path in mission_full.py params.yaml turbo.py navigation.py runtime_fast.py vision_track.py \
     ../bibika/{bench,inspect_ap,usb_camera}.py /opt/ros/lyrical/setup.bash \
     ../sensors/install/local_setup.bash; do
     [[ -r $path ]] || fail "Недоступен файл $path"

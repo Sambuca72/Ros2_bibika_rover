@@ -4,7 +4,7 @@ Stations:
   1. WAIT_LIGHT      : Wait for green LED in traffic-light ROI (--wait-light)
   2. SPRINT_STRIPES  : Faster straight sprint to 5 yellow stripes (+roll-in), >=1.15s Hold pause
   3. BUMPS_ZIGZAG    : Turn 1 -> 2 speed bumps -> Turn 2 & 50cm Zig-Zag (with anti-stall) -> detect 1st box
-  4. SLALOM_BOXES    : Lidar-detected alternating slalom around 3 construction boxes + live repulsor
+  4. SLALOM_BOXES    : Lidar-anchored slalom with space for rear corners
   5. Parking: marker and blue paint -> front-in -> Hold -> retrace -> lock on lane
   6. Gate: right hairpin -> stop -> observe lift while in Hold
   7. Finish: pass gate -> left hairpin -> confirm finish -> stop
@@ -36,6 +36,7 @@ from sensor_msgs.msg import Image, LaserScan
 from std_srvs.srv import SetBool, Trigger
 
 from navigation import Navigator, Scan, Stop
+from turbo import Outer, accelerate_turn, brake_speed, weave
 from vision_track import (
     annotate_frame,
     detect_blue_parking,
@@ -119,48 +120,6 @@ def count_points_box(pts, x0, x1, y0, y1):
         return 0
     m = (pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
     return int(np.count_nonzero(m))
-
-
-def compute_slalom_gap(pts, v_lat, dyaw_w, lane_half=0.31, max_amp=0.165):
-    """Follow-the-Gap inside the 65cm lane: find closest blocking box ahead and center of widest free gap.
-
-    Ignores boxes that are already beside the robot's front bumper (u < 0.13 and laterally clear >= 0.14m)
-    so the rover starts smoothly transitioning to the next box 15-20cm earlier.
-    Returns (v_ref, (bu, by_med, gap_side)) or (None, None) if no box in [0.04, 0.72]m.
-    """
-    if pts.shape[0] == 0:
-        return None, None
-    cd, sd = math.cos(dyaw_w), math.sin(dyaw_w)
-    u_pts = pts[:, 0] * cd - pts[:, 1] * sd
-    y_pts = v_lat + pts[:, 0] * sd + pts[:, 1] * cd
-    # Keep points ahead of bumper (u >= 0.13) OR still blocking our path at close range
-    m_ahead = (u_pts >= 0.13) & (u_pts <= 0.72) & (np.abs(y_pts) <= lane_half)
-    m_close_block = (u_pts >= 0.04) & (u_pts < 0.13) & (np.abs(y_pts - v_lat) < 0.14)
-    m_box = m_ahead | m_close_block
-    sub_u = u_pts[m_box]
-    sub_y = y_pts[m_box]
-    if sub_u.size < 4:
-        return None, None
-    u_near = float(np.percentile(sub_u, 10))
-    near_m = sub_u <= u_near + 0.18
-    if int(np.count_nonzero(near_m)) < 4:
-        return None, None
-    ny = sub_y[near_m]
-    bu = float(np.percentile(sub_u[near_m], 15))
-    y_lo = float(np.percentile(ny, 10))
-    y_hi = float(np.percentile(ny, 90))
-    y_med = float(np.median(ny))
-
-    # Compare free gap width on left [y_hi .. +lane_half] vs right [-lane_half .. y_lo]
-    gap_l = lane_half - y_hi
-    gap_r = y_lo - (-lane_half)
-    if gap_l >= gap_r:
-        v_target = 0.5 * (y_hi + lane_half)
-        v_target = max(0.115, min(max_amp, v_target))
-        return v_target, (bu, y_med, "L")
-    v_target = 0.5 * (-lane_half + y_lo)
-    v_target = min(-0.115, max(-max_amp, v_target))
-    return v_target, (bu, y_med, "R")
 
 
 class FullMissionNode:
@@ -253,7 +212,10 @@ class FullMissionNode:
                 if pre_res.success:
                     break
                 self.spin(0.35)
-            require(pre_res is not None and pre_res.success, f"PreArm в Guided не пройден ({getattr(pre_res, 'message', '')})")
+            require(
+                pre_res is not None and pre_res.success,
+                f"PreArm в Guided не пройден ({getattr(pre_res, 'message', '')})",
+            )
             require(self.call(self.arm, ArmMotors.Request(arm=True)).result, "Arm отклонён")
         t_wait = clock()
         self.spin(2.5, lambda: self.state(15, True, t_wait - 0.5, check_flying=True))
@@ -270,12 +232,20 @@ class FullMissionNode:
         require(self.last["/ap/status"][1].mode == 4, f"Hold ({label}) не подтверждён")
         self.spin(1.0, lambda: abs(self.last["/odom"][1].twist.twist.linear.x) < 0.018)
         t_still = clock()
+        start = t_still
         while clock() - t_still < hold_seconds:
             self.spin(0.05)
+            require(clock() - start < hold_seconds + 3.0, "Не удалось остановиться в зоне")
+            require(self.state(4, True, check_flying=False), "Hold потерян")
+            received, od = self.last["/odom"]
+            require(clock() - received < 0.45, "Нет свежей одометрии")
+            if abs(od.twist.twist.linear.x) > 0.015 or abs(od.twist.twist.angular.z) > 0.05:
+                t_still = clock()
         print(f"ПАУЗА ({label}) ВЫДЕРЖАНА: {clock() - t_still:.2f} с в Hold!", flush=True)
 
     def stop_final(self, enabled):
         self.ending = True
+
         def safe(fn):
             try:
                 fn()
@@ -393,10 +363,15 @@ class FullMissionNode:
             t_wait = clock()
             last_log = t_wait
             streak = 0
+            green_stamp = None
             while clock() - t_wait < 90.0:
                 self.spin(0.08)
                 bgr = self.bgr_from_msg(self.last["/camera/image_raw"][1])
                 is_g, gn = detect_green(bgr, self.cfg)
+                stamp = self.last["/camera/image_raw"][1].header.stamp
+                if stamp == green_stamp:
+                    continue
+                green_stamp = stamp
                 streak = streak + 1 if is_g else 0
                 if clock() - last_log >= 2.0:
                     last_log = clock()
@@ -441,6 +416,7 @@ class FullMissionNode:
             stage_s = 0.0
             err_f = 0.0
             stripes_seen_dist = None
+            outer = Outer()
             sprint_gate1_t = None
             blind_since = None
             blind_yaw = None
@@ -449,17 +425,10 @@ class FullMissionNode:
             stall_since = None
             boost_until = -1.0
 
-            # Slalom state
+            # Slalom reference
             slalom_origin = None  # (ox, oy, yaw_west)
             slalom_u_b1 = 0.65
             slalom_s1 = 1  # +1 pass left, -1 pass right
-            slalom_v_ref = 0.0
-            slalom_clear_since = None
-            slalom_recoveries = 0
-            slalom_rec_phase = None  # "back" or "turn"
-            slalom_rec_s = 0.0
-            slalom_rec_dir = 1.0     # +1 left, -1 right
-            slalom_rec_t0 = 0.0
 
             t0 = clock()
             step = 0
@@ -500,11 +469,8 @@ class FullMissionNode:
                 pts = scan_points_robot(sc, self.cfg["laser_x_offset"])
                 bgr = self.bgr_from_msg(im)
 
-                # Stage-appropriate emergency front bumper (disabled during reverse!)
-                if stage == "SLALOM_RECOVER":
-                    d_bump = float("inf")
-                    bump_lim = 0.0
-                elif stage == "SLALOM_BOXES":
+                # Keep the emergency bumper active throughout the slalom.
+                if stage == "SLALOM_BOXES":
                     d_bump, _ = corridor_distance(
                         pts, self.cfg["slalom_bumper_half_y"], min_points=3, x_min=0.05, x_max=2.0
                     )
@@ -515,7 +481,7 @@ class FullMissionNode:
                     )
                     bump_lim = self.cfg["bumper_stop_m"]
 
-                if stage != "SLALOM_RECOVER" and d_bump < bump_lim:
+                if d_bump < bump_lim:
                     self.save_debug_image(
                         bgr,
                         dict(stage="BUMPER_STOP", t=el, dist=dist, yaw_deg=yaw_deg,
@@ -542,26 +508,33 @@ class FullMissionNode:
 
                     if stripes_seen_dist is None and dist >= self.cfg["stripes_min_dist_m"] and hit_s:
                         stripes_seen_dist = dist
-                        print(
-                            f"[{el:.1f}s] Вижу 5 полосочек (d={dist:.2f}m, frac={sfrac:.3f}) -> "
-                            f"докат +{self.cfg['stripes_roll_in_m']:.2f}m",
-                            flush=True,
-                        )
-                    rolled = stripes_seen_dist is not None and (dist - stripes_seen_dist) >= self.cfg["stripes_roll_in_m"]
-                    if rolled or dist >= self.cfg["stripes_fallback_dist_m"]:
-                        why = f"roll={dist - stripes_seen_dist:.2f}m" if rolled else "fallback"
+                    target = self.cfg["stripes_fallback_dist_m"]
+                    if stripes_seen_dist is not None:
+                        target = min(2.75, max(2.66, stripes_seen_dist + self.cfg["stripes_roll_in_m"]))
+                    remaining = target - dist
+                    if remaining <= 0.015:
                         sprint_dt = (el - sprint_gate1_t) if sprint_gate1_t is not None else el
-                        bonus_str = "БОНУС <=12с ОК!" if sprint_dt <= 12.0 else "медленнее 12с"
                         print(
-                            f"[{el:.1f}s] 5 ПОЛОСОЧЕК ({why}, d={dist:.2f}m) | "
-                            f"от 1-го створа: {sprint_dt:.2f}с ({bonus_str}) -> ПАУЗА {self.cfg['stripes_pause_s']}с!",
+                            f"Торможение на {dist:.3f} м, цель {target:.2f}, полосы {stripes_seen_dist}",
                             flush=True,
                         )
                         self.save_debug_image(
                             bgr,
-                            dict(stage="STRIPES_HIT", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=err_f or 0.0, v=0.0, w=0.0, front=min(9.99, d_bump), extra=f"dt={sprint_dt:.1f}s"),
-                            pl, pr, pc, tag="stripes_hit",
+                            dict(
+                                stage="STRIPES_HIT",
+                                t=el,
+                                dist=dist,
+                                yaw_deg=yaw_deg,
+                                err=err_f or 0.0,
+                                v=0.0,
+                                w=0.0,
+                                front=min(9.99, d_bump),
+                                extra=f"dt={sprint_dt:.1f}s",
+                            ),
+                            pl,
+                            pr,
+                            pc,
+                            tag="stripes_hit",
                         )
                         enabled = False
                         self.pause_in_hold(self.cfg["stripes_pause_s"], "5 полос")
@@ -578,16 +551,17 @@ class FullMissionNode:
                         print(f"[{clock() - t0:.1f}s] СТАРТ ЭТАПА BUMPS_ZIGZAG!", flush=True)
                         continue
 
-                    # Fast sprint on straight; brake down to 0.10 m/s immediately upon seeing stripes for zero overshoot
-                    if stripes_seen_dist is not None:
-                        v_cmd = self.cfg["speed_straight"]
-                    else:
-                        v_cmd = self.cfg["speed_sprint"]
-
+                    v_cmd = brake_speed(remaining, v_odom, self.cfg["speed_sprint"])
+                    if abs(yaw_rel) > 0.12 or (err_raw is not None and abs(err_raw) > 0.38):
+                        v_cmd = min(v_cmd, 0.18)
+                    if d_bump < 0.52:
+                        v_cmd = min(v_cmd, 0.12)
                     vis_term = 0.0
                     if dist >= 0.25 and sfrac < 0.02 and err_raw is not None:
                         err_f = 0.5 * err_raw + 0.5 * (0.0 if err_f is None else err_f)
-                        clamped = max(-self.cfg["vis_clamp_straight"], min(self.cfg["vis_clamp_straight"], err_f))
+                        clamped = max(
+                            -self.cfg["vis_clamp_straight"], min(self.cfg["vis_clamp_straight"], err_f)
+                        )
                         vis_term = self.cfg["k_vis_straight"] * clamped
                     w_cmd = -self.cfg["k_yaw_straight"] * yaw_rel + vis_term
                     w_cmd = max(-self.cfg["max_turn_straight"], min(self.cfg["max_turn_straight"], w_cmd))
@@ -598,7 +572,7 @@ class FullMissionNode:
                 elif stage == "BUMPS_ZIGZAG":
                     _, sfrac, _ = detect_stripes(bgr, self.cfg)
                     westbound = abs(wrap(yaw_rel - math.pi)) < self.cfg["boxes_yaw_tol_rad"]
-                    if stage_s >= self.cfg["boxes_min_s_after_m"] and westbound and abs(err_f or 0.0) < 0.25:
+                    if stage_s >= self.cfg["boxes_min_s_after_m"] and westbound and outer.x < .34:
                         box1 = detect_nearest_box_cluster(
                             pts, x_min=0.14, x_max=self.cfg["boxes_detect_m"],
                             half_y=self.cfg["boxes_half_y"], min_points=4,
@@ -627,10 +601,8 @@ class FullMissionNode:
                             # Initialize slalom frame aligned with westbound lane
                             yaw_west = wrap(yaw0 + math.pi)
                             slalom_origin = (px, py, yaw_west)
-                            slalom_u_b1 = max(0.36, bx_lane + 0.04)
+                            slalom_u_b1 = max(0.26, bx_lane + 0.045)
                             slalom_s1 = 1 if by_lane < 0.0 else -1
-                            slalom_v_ref = slalom_s1 * self.cfg["slalom_lat_amp"]
-                            slalom_clear_since = None
                             stage = "SLALOM_BOXES"
                             stage_s = 0.0
                             stall_since = None
@@ -639,37 +611,9 @@ class FullMissionNode:
                     l_scale = 0.82 if stage_s >= 2.8 else 1.0
                     err_raw, pl, pr, pc = detect_lane_road(bgr, self.cfg, straight_mode=False, lane_scale=l_scale)
 
-                    if stage_s < 0.35 or (stage_s < 0.65 and sfrac > 0.015):
-                        blind_since = None
-                        err_f = 0.22
-                        w_cmd = 0.22
-                        v_cmd = 0.088
-                    elif err_raw is None:
-                        v_cmd, w_cmd, err_f, blind_since, blind_yaw, stop_blind = self._handle_blind(
-                            now_t, el, dist, yaw_rel, yaw_deg, err_f, blind_since, blind_yaw, bgr, d_bump
-                        )
-                        if stop_blind:
-                            break
-                    else:
-                        blind_since = None
-                        blind_yaw = None
-                        err_f = err_raw if err_f is None else (
-                            self.cfg["err_alpha"] * err_raw + (1.0 - self.cfg["err_alpha"]) * err_f
-                        )
-                        w_cmd = self.cfg["kp_curve"] * err_f - self.cfg["kd_gyro"] * w_odom
-                        if stage_s < 1.2 and yaw_deg < 50.0:
-                            w_cmd = max(0.05, w_cmd)
-                        w_cmd = max(-self.cfg["max_turn"], min(self.cfg["max_turn"], w_cmd))
-                        # Speed boost ONLY on the straight with the 2 speed bumps (after Turn 1, before Turn 2)
-                        on_bumps_straight = (
-                            0.95 <= stage_s <= 2.55
-                            and abs(wrap(yaw_rel - math.pi / 2.0)) < 0.24
-                            and abs(err_f) < 0.18
-                        )
-                        if on_bumps_straight:
-                            v_cmd = self.cfg["speed_bumps_straight"]
-                        else:
-                            v_cmd = self.compute_curve_speed(abs(err_f))
+                    err_f = err_raw
+                    v_cmd, w_cmd = outer.follow(ds, yaw_rel, err_raw, now_t)
+                    note = f"path={outer.progress:.2f} x={outer.x:.2f} y={outer.y:.2f}"
 
                 # ================================================================
                 # STAGE 4: SLALOM_BOXES (3 alternating construction boxes)
@@ -684,128 +628,41 @@ class FullMissionNode:
                         slalom_origin = (px, py, yaw_west)
                         slalom_u_b1 = max(0.36, bx + 0.04)
                         slalom_s1 = 1 if by < 0.0 else -1
-                        slalom_v_ref = slalom_s1 * self.cfg["slalom_lat_amp"]
-                        slalom_clear_since = None
-                        slalom_recoveries = 0
-                        print(f"[{el:.1f}s] SLALOM_INIT: box1 x={bx:.2f} y={by:+.2f} s1={slalom_s1:+d}", flush=True)
+                        print(
+                            f"[{el:.1f}s] SLALOM_INIT: box1 x={bx:.2f} y={by:+.2f} s1={slalom_s1:+d}",
+                            flush=True,
+                        )
                         stage = "SLALOM_BOXES"
                         stage_s = 0.0
                         continue
                     v_cmd = self.cfg["slalom_speed"]
                     w_cmd = max(-0.20, min(0.20, -1.2 * wrap(yaw_rel - math.pi)))
 
-                elif stage == "SLALOM_RECOVER":
-                    # Short backup + pivot toward free gap instead of aborting the whole run
-                    if slalom_rec_phase == "back":
-                        slalom_rec_s += ds
-                        if slalom_rec_s >= self.cfg["slalom_recover_back_m"] or (now_t - slalom_rec_t0) >= 2.2:
-                            slalom_rec_phase = "turn"
-                            slalom_rec_t0 = now_t
-                            print(f"[{el:.1f}s] SLALOM_RECOVER: откат {slalom_rec_s:.2f}м готов -> доворот {'ВЛЕВО' if slalom_rec_dir > 0 else 'ВПРАВО'}!", flush=True)
-                        v_cmd = -0.115
-                        w_cmd = 0.0
-                        note = f"rec_back={slalom_rec_s:.2f}"
-                    else:
-                        if (now_t - slalom_rec_t0) >= 0.85:
-                            print(f"[{el:.1f}s] SLALOM_RECOVER: доворот готов -> возврат в SLALOM_BOXES!", flush=True)
-                            stage = "SLALOM_BOXES"
-                            continue
-                        v_cmd = 0.078
-                        w_cmd = 0.35 * slalom_rec_dir
-                        note = f"rec_turn={'L' if slalom_rec_dir > 0 else 'R'}"
-
                 elif stage == "SLALOM_BOXES":
+                    if slalom_origin is None:
+                        raise RuntimeError("Нет точки входа на стройку")
                     ox, oy, yaw_west = slalom_origin
                     dx_w = px - ox
                     dy_w = py - oy
                     cw, sw = math.cos(yaw_west), math.sin(yaw_west)
-                    u = cw * dx_w + sw * dy_w       # forward progress along west straight
+                    u = cw * dx_w + sw * dy_w  # forward progress along west straight
                     v_lat = -sw * dx_w + cw * dy_w  # lateral offset (+left)
                     dyaw_w = wrap(yaw_from_odom(od) - yaw_west)
 
-                    # Follow-the-Gap inside the 65cm lane
-                    gap_v_ref, gap_info = compute_slalom_gap(
-                        pts, v_lat, dyaw_w, lane_half=0.31, max_amp=self.cfg["slalom_lat_amp"]
-                    )
-                    if gap_v_ref is not None:
-                        slalom_clear_since = None
-                        bu, by_lane, gside = gap_info
-                        # Smooth lateral reference transition so the rover arcs smoothly instead of snapping
-                        slalom_v_ref = 0.40 * gap_v_ref + 0.60 * slalom_v_ref
-                        box_tag = f"GAP({gside},u={bu:.2f},y={by_lane:+.2f})"
-                    else:
-                        box_tag = "GAP(clear)"
-                        if u >= slalom_u_b1 + 0.38:
-                            if slalom_clear_since is None:
-                                slalom_clear_since = now_t
-
-                    # Close-range backup-pivot recovery BEFORE hitting emergency bumper
-                    if d_bump <= self.cfg["slalom_recover_m"] and slalom_recoveries < self.cfg["slalom_recover_max"]:
-                        slalom_recoveries += 1
-                        slalom_rec_phase = "back"
-                        slalom_rec_s = 0.0
-                        slalom_rec_t0 = now_t
-                        slalom_rec_dir = 1.0 if slalom_v_ref >= v_lat else -1.0
-                        print(
-                            f"[{el:.1f}s] SLALOM_RECOVER #{slalom_recoveries}: близко к коробке ({d_bump:.2f}м) "
-                            f"-> откат {self.cfg['slalom_recover_back_m']:.2f}м и доворот {'ВЛЕВО' if slalom_rec_dir > 0 else 'ВПРАВО'}!",
-                            flush=True,
-                        )
-                        self.save_debug_image(
-                            bgr,
-                            dict(stage="SLALOM_RECOVER", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=v_lat, v=0.0, w=0.0, front=d_bump, extra=f"rec#{slalom_recoveries}"),
-                            [], [], [], tag=f"slalom_rec{slalom_recoveries}",
-                        )
-                        stage = "SLALOM_RECOVER"
-                        continue
-
-                    done_clear = (
-                        u >= slalom_u_b1 + 0.38
-                        and slalom_clear_since is not None
-                        and (now_t - slalom_clear_since) >= 0.20
-                    )
-                    if done_clear or u >= slalom_u_b1 + 0.78:
-                        print(f"[{el:.1f}s] СТРОЙКА (3 КОРОБКИ) ПРОЙДЕНА! u={u:.2f}m lat={v_lat:+.2f}m -> TO_PARKING", flush=True)
-                        self.save_debug_image(
-                            bgr,
-                            dict(stage="SLALOM_DONE", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=v_lat, v=0.0, w=0.0, front=min(9.99, d_bump), extra=f"u={u:.2f}"),
-                            [], [], [], tag="slalom_done",
-                        )
+                    # Follow three alternating blocks, anchored to the first lidar return.
+                    spacing = self.cfg["slalom_box_spacing"]
+                    if u >= slalom_u_b1 + 2 * spacing + 0.28:
+                        print(f"[{el:.1f}s] Все три блока позади, u={u:.2f}, lat={v_lat:+.2f}", flush=True)
                         if args.stop_after == "slalom":
                             break
                         stage = "TO_PARKING"
                         stage_s = 0.0
                         err_f = None
-                        blind_since = None
-                        stall_since = None
+                        blind_since = stall_since = None
                         continue
-
-                    v_ref = slalom_v_ref
-                    # Live close-range side repulsor in robot frame
-                    repulse = 0.0
-                    near_box = detect_nearest_box_cluster(pts, x_min=0.04, x_max=0.40, half_y=0.22, min_points=3)
-                    if near_box is not None:
-                        _, nby, _ = near_box
-                        if abs(nby) < self.cfg["slalom_repulse_y"]:
-                            push_dir = 1.0 if nby < 0.0 else -1.0
-                            repulse = push_dir * (self.cfg["slalom_repulse_y"] - abs(nby)) * 1.9
-
-                    lat_err = v_ref - v_lat
-                    # Smooth <= 30 deg (0.52 rad) attack angle so the rover glides through all 3 boxes without stalling sideways
-                    yaw_des = wrap(
-                        yaw_west + max(-0.52, min(0.52, self.cfg["slalom_k_lat"] * lat_err + repulse))
-                    )
-                    yaw_err = wrap(yaw_des - yaw_from_odom(od))
-                    s_max_w = self.cfg["slalom_max_turn"]
-                    w_cmd = max(-s_max_w, min(s_max_w, self.cfg["slalom_k_yaw"] * yaw_err))
-                    v_cmd = (
-                        self.cfg["slalom_turn_speed"]
-                        if (abs(yaw_err) > 0.24 or abs(lat_err) > 0.11)
-                        else self.cfg["slalom_speed"]
-                    )
-                    note = f"u={u:.2f} lat={v_lat:+.2f}/{v_ref:+.2f} {box_tag}"
+                    require(abs(v_lat) < 0.20 and abs(dyaw_w) < 1.0, "Отклонение на стройке")
+                    v_cmd, w_cmd = weave(u, v_lat, dyaw_w, slalom_u_b1, slalom_s1, spacing)
+                    note = f"u={u:.2f} lat={v_lat:+.2f} first={slalom_u_b1:.2f}"
 
                 # ================================================================
                 # STAGE 5A: TO_PARKING (180-deg left turn from west straight to east straight)
@@ -814,7 +671,7 @@ class FullMissionNode:
                     eastbound = abs(wrap(yaw_rel - 0.0)) < 0.28
                     if stage_s >= self.cfg["park_min_s_after_slalom"] and eastbound:
                         if args.skip_parking:
-                            print(f"[{el:.1f}s] --skip-parking: едем сразу к INNER_TO_GATE", flush=True)
+                            print(f"[{el:.1f}s] --skip-parking: едем к шлагбауму", flush=True)
                             stage = "skip"
                             stage_s = 0.0
                             err_f = None
@@ -849,6 +706,8 @@ class FullMissionNode:
                             w_cmd = max(0.05, w_cmd)
                         w_cmd = max(-self.cfg["max_turn"], min(self.cfg["max_turn"], w_cmd))
                         v_cmd = self.compute_curve_speed(abs(err_f))
+                        if abs(yaw_rel) > 0.55 and d_bump > 0.38:
+                            v_cmd, w_cmd = accelerate_turn(v_cmd, w_cmd)
 
                 # ================================================================
                 # Anti-stall boost (prevents sitting still in tight zig-zag / hairpins)
@@ -889,7 +748,7 @@ class FullMissionNode:
                         flush=True,
                     )
                 step += 1
-                self.spin(0.08)
+                self.spin(0.055)
 
             if "/camera/image_raw" in self.last:
                 bgr_f = self.bgr_from_msg(self.last["/camera/image_raw"][1])

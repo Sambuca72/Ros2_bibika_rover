@@ -466,11 +466,17 @@ class Navigator:
                 self.change("DONE", t)
                 return 0.0, 0.0
             check(self.s < 3.70, "finish not confirmed")
-        speed = 0.075 if self.stage == "REJOIN" or not valid else 0.115
-        w = self.route.steer(x, y, a, speed) * (-1 if final else 1)
+        curvature = self.route.steer(x, y, a, 1.) * (-1 if final else 1)
+        cap = .24 if not narrow else .18
+        if self.stage == "REJOIN" or not valid:
+            cap = .075
+        elif (not final and abs(a)>2.55 and self.x-self.gate_line < .72) or (final and (self.s<.68 or abs(a)>2.55)):
+            cap = .115
+        speed = min(cap,.36/max(.1,abs(curvature)))
+        w = speed*curvature
         if valid:
             w += limit(0.22 * self.err, 0.045)
-        return speed, limit(w, 0.35)
+        return speed, limit(w, .41)
 
     def tick(self, t, travel, yaw, scan, frame, scan_id, cam_id, still=False):
         check(all(isfinite(v) for v in (t, travel, yaw)) and abs(travel) < 0.12, "odometry jump")
