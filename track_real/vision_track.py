@@ -55,6 +55,61 @@ def detect_blue_parking(bgr, cfg):
     return frac >= cfg["park_blue_min_frac"], frac
 
 
+def blue_mask(patch):
+    """Contiguous blue paint mask rejecting tiny specular reflections."""
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    b = patch[:, :, 0].astype(np.int16)
+    r = patch[:, :, 2].astype(np.int16)
+    bm = (
+        (b - r >= 18)
+        & (b >= 38)
+        & (hsv[:, :, 0] >= 79)
+        & (hsv[:, :, 0] <= 134)
+        & (hsv[:, :, 1] >= 65)
+    )
+    return cv2.morphologyEx(bm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def bay_ahead(bgr, cfg):
+    """Confirm blue parking bay directly ahead. Estimate lateral offset between its two edges."""
+    mask = blue_mask(bgr[185:416])
+    center = int(cfg["target_x"])
+    visible = float(mask[:, max(0, center - 95):min(640, center + 95)].mean()) > 0.062
+    offsets = []
+    for row in mask[::6]:
+        if not row[center]:
+            continue
+        left = np.flatnonzero(~row[:center].astype(bool))
+        right = np.flatnonzero(~row[center:].astype(bool))
+        if not left.size or not right.size:
+            continue
+        lo, hi = left[-1], center + right[0]
+        if 160 < hi - lo < 590:
+            offsets.append(((lo + hi) * 0.5 - center) * 0.52 / (hi - lo))
+    if len(offsets) < 4 or np.std(offsets) > 0.042:
+        return visible, None
+    return visible, float(np.median(offsets))
+
+
+def raised_bands(bgr):
+    """Estimate gate boom slope from the two red bands beside the hinge (True=raised, False=low, None=unclear)."""
+    b, g, r = cv2.split(bgr[125:300, 320:510].astype(np.int16))
+    bands = ((r >= 38) & (r - g > 21) & (r - b > 21)).astype(np.uint8)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(bands)
+    marks = [
+        (x, y, area)
+        for (_, _, w, h, area), (x, y) in zip(stats[1:], centers[1:])
+        if 14 <= area <= 350 and max(w, h) < 40
+    ]
+    if len(marks) != 2:
+        return None
+    (x0, y0, a0), (x1, y1, a1) = marks
+    dx, dy = abs(x0 - x1), abs(y0 - y1)
+    if not 18 < np.hypot(dx, dy) < 90 or min(a0, a1) < 0.45 * max(a0, a1):
+        return None
+    return bool(dy >= 1.65 * dx)
+
+
 def detect_white_stopline(bgr, cfg):
     """Detect transverse white stop-line across center of the 40 cm gate lane."""
     x0, y0, x1, y1 = cfg["gate_stopline_roi"]
@@ -175,6 +230,9 @@ def detect_lane_road(bgr, cfg, straight_mode=False, lane_scale=1.0, exclude_blue
                 continue
             l_edge = int(s_idx)
             r_edge = int(e_idx - 1)
+            # Ignore the thin dark outer rim outside the white lane border (35-65 px wide with both edges visible)
+            if l_edge > 8 and r_edge < 631 and w_run < 85:
+                continue
             if prev_interval is not None:
                 ov_l = max(l_edge, prev_interval[0])
                 ov_r = min(r_edge, prev_interval[1])

@@ -56,7 +56,7 @@ bumper_half_y: 0.125
 boxes_min_s_after_m: 3.30
 boxes_detect_m: 0.78
 boxes_half_y: 0.25
-boxes_yaw_tol_rad: 0.22
+boxes_yaw_tol_rad: 0.55
 slalom_lat_amp: 0.165
 slalom_box_spacing: 0.49
 slalom_speed: 0.082
@@ -79,8 +79,8 @@ park_left_turn_s_east: 0.24
 park_right_turn_s_east: 0.66
 park_left_turn_after_blue: 0.10
 park_bay_spacing: 0.42
-park_pivot_v: 0.055
-park_pivot_w: 0.32
+park_pivot_v: 0.068
+park_pivot_w: 0.36
 park_entry_dist: 0.46
 park_front_stop_m: 0.24
 park_pause_s: 2.30
@@ -100,7 +100,7 @@ gate_wait_timeout_s: 35.0
 # Stage 7: Second hairpin & finish line
 finish_min_s_after_gate: 2.10
 finish_roi: [160, 290, 480, 430]
-finish_roll_in_m: 0.50
+finish_roll_in_m: 0.28
 finish_fallback_east_m: 0.90
 
 # Logging

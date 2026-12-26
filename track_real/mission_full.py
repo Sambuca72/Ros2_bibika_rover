@@ -39,6 +39,7 @@ from std_srvs.srv import SetBool, Trigger
 
 from vision_track import (
     annotate_frame,
+    bay_ahead,
     detect_blue_parking,
     detect_finish_line,
     detect_gate_bar,
@@ -46,6 +47,7 @@ from vision_track import (
     detect_lane_road,
     detect_stripes,
     detect_white_stopline,
+    raised_bands,
 )
 
 sys.path.insert(0, str(Path("../bibika").resolve()))
@@ -447,6 +449,7 @@ class FullMissionNode:
             park_votes_right_occ = 0
             park_chosen_bay = None  # "left" or "right"
             park_drive_s = 0.0
+            park_paint_hits = 0
             park_abort_to_right = False
             park_exit_u_east = 0.90
 
@@ -601,7 +604,7 @@ class FullMissionNode:
                 elif stage == "BUMPS_ZIGZAG":
                     _, sfrac, _ = detect_stripes(bgr, self.cfg)
                     westbound = abs(wrap(yaw_rel - math.pi)) < self.cfg["boxes_yaw_tol_rad"]
-                    if stage_s >= self.cfg["boxes_min_s_after_m"] and westbound and abs(err_f or 0.0) < 0.25:
+                    if stage_s >= self.cfg["boxes_min_s_after_m"] and westbound and (abs(err_f or 0.0) < 0.35 or d_bump < 0.65):
                         box1 = detect_nearest_box_cluster(
                             pts, x_min=0.14, x_max=self.cfg["boxes_detect_m"],
                             half_y=self.cfg["boxes_half_y"], min_points=4,
@@ -871,23 +874,22 @@ class FullMissionNode:
                         u_pts_p = park_east_s + pts[:, 0] * cy_p - pts[:, 1] * sy_p
                         y_pts_p = pts[:, 0] * sy_p + pts[:, 1] * cy_p
                         m_y = (y_pts_p >= 0.28) & (y_pts_p <= 1.25)
-                        cnt_bay1 = int(np.count_nonzero(m_y & (u_pts_p >= 0.30) & (u_pts_p < 0.76)))
-                        cnt_bay2 = int(np.count_nonzero(m_y & (u_pts_p >= 0.76) & (u_pts_p <= 1.26)))
+                        cnt_bay1 = int(np.count_nonzero(m_y & (u_pts_p >= 0.22) & (u_pts_p < 0.68)))
+                        cnt_bay2 = int(np.count_nonzero(m_y & (u_pts_p >= 0.68) & (u_pts_p <= 1.18)))
                     else:
                         cnt_bay1, cnt_bay2 = 0, 0
 
-                    if park_east_s <= 0.36:
+                    if park_east_s <= 0.26:
                         if cnt_bay1 >= 3:
                             park_votes_left_occ += 1
                         if cnt_bay2 >= 3:
                             park_votes_right_occ += 1
 
-                    # Bay 1 turn point = 0.27m (+0.17m arc -> 0.44m = dead center of Bay 1, all 4 wheels inside blue!)
-                    # Bay 2 turn point = 0.64m (+0.17m arc -> 0.81m = dead center of Bay 2, 13cm clear of right white line!)
-                    turn_left_s = 0.27
-                    turn_right_s = 0.64
+                    # Calibrated for full-run yaw0: Bay 1 turn = 0.24m, Bay 2 turn = 0.56m
+                    turn_left_s = 0.24
+                    turn_right_s = 0.56
 
-                    if park_chosen_bay is None and park_east_s >= turn_left_s - 0.03:
+                    if park_chosen_bay is None and park_east_s >= turn_left_s - 0.02:
                         left_occupied = (park_votes_left_occ > park_votes_right_occ) or (cnt_bay1 >= 3)
                         park_chosen_bay = "right" if left_occupied else "left"
                         print(
@@ -903,7 +905,7 @@ class FullMissionNode:
                             print(f"[{el:.1f}s] В 1-й клетке препятствие ({cnt_bay1}т) -> едем во 2-ю (ПРАВУЮ)!", flush=True)
                             park_chosen_bay = "right"
                         else:
-                            park_exit_u_east = park_east_s + 0.17
+                            park_exit_u_east = park_east_s
                             print(
                                 f"[{el:.1f}s] ЗАЕЗД В {park_chosen_bay.upper()} СИНЮЮ КЛЕТКУ "
                                 f"(s_east={park_east_s:.2f}m, B1/B2={cnt_bay1}/{cnt_bay2})!",
@@ -938,6 +940,7 @@ class FullMissionNode:
                         print(f"[{el:.1f}s] Повернули на Север (yaw={yaw_deg:+.1f}d) -> заезжаем в клетку!", flush=True)
                         stage = "PARK_DRIVE_IN"
                         park_drive_s = 0.0
+                        park_paint_hits = 0
                         stage_s = 0.0
                         continue
                     v_cmd = self.cfg["park_pivot_v"]
@@ -947,6 +950,14 @@ class FullMissionNode:
                 elif stage == "PARK_DRIVE_IN":
                     park_drive_s += ds
                     d_front_bay, _ = corridor_distance(pts, 0.16, min_points=3, x_min=0.08, x_max=1.5)
+                    # Vision check from feat/parking-recovery: confirm blue paint directly ahead & center inside bay!
+                    blue_ok, bay_off = bay_ahead(bgr, self.cfg)
+                    if blue_ok:
+                        park_paint_hits += 1
+                    vis_steer = 0.0
+                    if blue_ok and bay_off is not None and abs(bay_off) < 0.21:
+                        vis_steer = max(-0.18, min(0.18, -1.6 * bay_off))
+
                     # Double-check: if we turned into LEFT bay and see boxes right in front (<0.85m), abort to RIGHT bay!
                     if park_chosen_bay == "left" and park_drive_s < 0.14 and d_front_bay < 0.85:
                         print(
@@ -959,13 +970,29 @@ class FullMissionNode:
                         stage = "PARK_PIVOT_OUT"
                         stage_s = 0.0
                         continue
+                    # Blue-bay verification: if NO blue paint ahead after 0.26m, reverse out immediately (never park on white!)
+                    if park_chosen_bay == "left" and park_drive_s >= 0.26 and park_paint_hits < 2:
+                        print(
+                            f"[{el:.1f}s] НЕТ СИНЕЙ КРАСКИ ВПЕРЕДИ (paint={park_paint_hits}, d_in={park_drive_s:.2f}m) -> "
+                            f"откат и переезд к ПРАВОЙ клетке!",
+                            flush=True,
+                        )
+                        park_chosen_bay = "right"
+                        park_abort_to_right = True
+                        stage = "PARK_REVERSE"
+                        stage_s = 0.0
+                        continue
                     if park_drive_s >= self.cfg["park_entry_dist"] or d_front_bay <= self.cfg["park_front_stop_m"]:
                         why = f"d_in={park_drive_s:.2f}m" if park_drive_s >= self.cfg["park_entry_dist"] else f"lidar={d_front_bay:.2f}m"
-                        print(f"[{el:.1f}s] В КЛЕТКЕ ПАРКОВКИ ({why}) -> ПАУЗА {self.cfg['park_pause_s']} с в Hold!", flush=True)
+                        print(
+                            f"[{el:.1f}s] В КЛЕТКЕ ПАРКОВКИ ({why}, blue_hits={park_paint_hits}) -> "
+                            f"ПАУЗА {self.cfg['park_pause_s']} с в Hold!",
+                            flush=True,
+                        )
                         self.save_debug_image(
                             bgr,
                             dict(stage="PARKED", t=el, dist=dist, yaw_deg=yaw_deg,
-                                 err=0.0, v=0.0, w=0.0, front=min(9.99, d_front_bay), extra=why),
+                                 err=0.0, v=0.0, w=0.0, front=min(9.99, d_front_bay), extra=f"{why} bp={park_paint_hits}"),
                             [], [], [], tag="parked",
                         )
                         enabled = False
@@ -981,14 +1008,14 @@ class FullMissionNode:
                         print(f"[{clock() - t0:.1f}s] ЗАДНИЙ ХОД С ПАРКОВКИ (гиростабилизация +90d)!", flush=True)
                         continue
                     v_cmd = 0.085
-                    w_cmd = max(-0.25, min(0.25, 1.35 * wrap(math.pi / 2.0 - yaw_rel)))
-                    note = f"in={park_drive_s:.2f}m"
+                    w_cmd = max(-0.25, min(0.25, 1.35 * wrap(math.pi / 2.0 - yaw_rel) + vis_steer))
+                    note = f"in={park_drive_s:.2f}m bp={park_paint_hits}"
 
                 elif stage == "PARK_REVERSE":
-                    # Gyro-stabilized reverse back onto the eastbound lane
-                    rev_target = max(0.48, park_drive_s + 0.12)
+                    # Gyro-stabilized reverse back onto the eastbound lane (leave room for reverse arc)
+                    rev_target = max(0.24, park_drive_s - 0.10)
                     if stage_s >= rev_target:
-                        print(f"[{el:.1f}s] Выехали задом на полосу (s_rev={stage_s:.2f}m, yaw={yaw_deg:+.1f}d) -> поворот на Восток!", flush=True)
+                        print(f"[{el:.1f}s] Выехали задом (s_rev={stage_s:.2f}m, yaw={yaw_deg:+.1f}d) -> обратная дуга на Восток!", flush=True)
                         stage = "PARK_PIVOT_OUT"
                         stage_s = 0.0
                         continue
@@ -1000,12 +1027,12 @@ class FullMissionNode:
                     note = f"rev={stage_s:.2f}/{rev_target:.2f}"
 
                 elif stage == "PARK_PIVOT_OUT":
+                    # Reverse the entry arc (-v, -w) from feat/parking-recovery so rover returns cleanly to lane centerline (y ~ 0)!
                     yaw_err = wrap(0.0 - yaw_rel)
-                    if abs(yaw_err) < 0.10 or yaw_rel <= 0.08:
+                    if abs(yaw_err) < 0.09 or yaw_rel <= 0.07:
                         if park_abort_to_right:
                             park_abort_to_right = False
-                            # Account for eastward arc traveled during pivot-in + pivot-out (~0.32m) so we don't overshoot Bay 2!
-                            park_east_s += 0.32
+                            park_east_s += 0.22
                             print(f"[{el:.1f}s] Вернулись на полосу (yaw={yaw_deg:+.1f}d, s_east={park_east_s:.2f}m) -> в ПРАВУЮ клетку!", flush=True)
                             stage = "PARK_SEARCH"
                             stage_s = 0.0
@@ -1023,9 +1050,9 @@ class FullMissionNode:
                         blind_since = None
                         gate_seen_east_to_west = False
                         continue
-                    v_cmd = self.cfg["park_pivot_v"]
+                    v_cmd = -self.cfg["park_pivot_v"]
                     w_cmd = -self.cfg["park_pivot_w"]
-                    note = "to0d"
+                    note = "rev_arc->0d"
 
                 # ================================================================
                 # STAGE 6: INNER_TO_GATE (180-deg right hairpin -> 40cm lane -> gate stop & wait)
@@ -1133,7 +1160,7 @@ class FullMissionNode:
                             continue
 
                     # Drive straight east past the remaining parking bay before entering the 180-deg right hairpin!
-                    straight_clear_m = max(0.12, 1.08 - park_exit_u_east)
+                    straight_clear_m = max(0.38, 0.96 - park_exit_u_east)
                     if stage_s < straight_clear_m:
                         w_cmd = max(-0.18, min(0.18, -1.35 * yaw_rel))
                         v_cmd = self.cfg["speed_straight"]
@@ -1155,8 +1182,8 @@ class FullMissionNode:
                         else:
                             blind_since = None
                             if not gate_seen_east_to_west:
-                                # Prevent crossing the left yellow line into the adjacent zig-zag lane!
-                                err_raw = min(0.06, err_raw)
+                                # Allow modest left lane-centering without crossing into the adjacent zig-zag lane
+                                err_raw = min(0.18, err_raw)
                             err_f = err_raw if err_f is None else (
                                 self.cfg["err_alpha"] * err_raw + (1.0 - self.cfg["err_alpha"]) * err_f
                             )
@@ -1165,9 +1192,9 @@ class FullMissionNode:
                                 min(self.cfg["max_turn"], self.cfg["kp_curve"] * err_f - self.cfg["kd_gyro"] * w_odom),
                             )
                             if not gate_seen_east_to_west:
-                                # Enforce right-hand hairpin progression (0 deg -> -90 deg -> -180 deg)
-                                w_cmd = min(0.04, w_cmd)
-                                if -145.0 < yaw_deg < -15.0:
+                                # Enforce right-hand hairpin progression without cutting the corner before entering the curve
+                                w_cmd = min(0.14, w_cmd)
+                                if -145.0 < yaw_deg < -35.0 and err_f < 0.08:
                                     w_cmd = min(-0.09, w_cmd)
                             v_cmd = self.compute_curve_speed(abs(err_f))
 
@@ -1241,8 +1268,8 @@ class FullMissionNode:
                                 -self.cfg["max_turn"],
                                 min(self.cfg["max_turn"], self.cfg["kp_curve"] * err_f - self.cfg["kd_gyro"] * w_odom),
                             )
-                            if not eastbound and stage_s >= 1.15:
-                                # Keep turning LEFT around the 2nd hairpin (-180 -> -90 -> 0 deg) without drifting right
+                            if not eastbound and stage_s >= 1.15 and yaw_deg < -15.0:
+                                # Keep turning LEFT only while still inside the 2nd hairpin (-180 -> -15 deg), never block right correction after exit!
                                 w_cmd = max(-0.06, w_cmd)
                             v_cmd = self.compute_curve_speed(abs(err_f))
 
