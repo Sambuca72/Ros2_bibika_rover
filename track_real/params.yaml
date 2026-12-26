@@ -6,14 +6,7 @@ speed_sprint: 0.32
 speed_bumps_straight: 0.16
 speed_straight: 0.10
 speed_turn_mid: 0.075
-speed_turn_sharp: 0.062
-speed_turn_pivot: 0.055
 max_turn: 0.35
-
-# Anti-stall boost in tight turns (prevents motor deadzone stall in zig-zag)
-stall_detect_s: 0.70
-stall_boost_s: 0.40
-stall_boost_v: 0.088
 
 # Stage 1: Straight sprint to 5 stripes (gyro + gentle vision fusion)
 k_yaw_straight: 1.20
@@ -21,11 +14,11 @@ k_vis_straight: 0.42
 vis_clamp_straight: 0.16
 max_turn_straight: 0.24
 
-# Stage 3 / General lane following: curves, bumps, zig-zag, hairpins
-kp_curve: 0.95
-kd_gyro: 0.10
-err_alpha: 0.55
-blind_straight_s: 0.70
+# Floor projection for lane observations, 640x480
+camera_height_m: 0.096
+camera_offset_m: 0.05
+horizon_y: 195
+focal_px: 245
 blind_stop_s: 2.20
 
 # Vision geometry & thresholds
@@ -36,11 +29,15 @@ stripes_min_frac: 0.045
 stripes_min_rows: 6
 stripes_min_dist_m: 1.30
 stripes_roll_in_m: 0.20
-stripes_fallback_dist_m: 2.50
+stripes_fallback_dist_m: 2.69
 stripes_pause_s: 1.15
+# Start to first sight of the transverse paint in the lower ROI.
+# Set max_odom_gain to 1.0 to disable short-distance compensation.
+stripes_reference_m: 2.41
+max_odom_gain: 1.23
 
 # Traffic light (--wait-light)
-light_roi: [55, 145, 185, 240]
+light_roi: [55, 145, 220, 240]
 green_min_g: 145
 green_diff_r: 35
 green_diff_b: 25
@@ -55,16 +52,12 @@ bumper_half_y: 0.125
 # Stage 4: Construction boxes slalom (Follow-the-Gap lidar + backup-pivot recovery)
 boxes_min_s_after_m: 3.30
 boxes_detect_m: 0.78
-boxes_half_y: 0.25
-boxes_yaw_tol_rad: 0.55
-slalom_lat_amp: 0.165
+boxes_yaw_tol_rad: 0.42
+slalom_lat_amp: 0.111
 slalom_box_spacing: 0.49
-slalom_speed: 0.082
-slalom_turn_speed: 0.062
+slalom_inside_m: 0.098
+slalom_speed: 0.098
 slalom_max_turn: 0.36
-slalom_k_lat: 2.60
-slalom_k_yaw: 1.85
-slalom_repulse_y: 0.185
 slalom_recover_m: 0.145
 slalom_recover_back_m: 0.13
 slalom_recover_max: 3
@@ -72,36 +65,33 @@ slalom_bumper_m: 0.095
 slalom_bumper_half_y: 0.088
 
 # Stage 5: Front-in parking + >=2s pause + yaw-stabilized reverse exit
-park_min_s_after_slalom: 1.75
-park_blue_roi: [0, 275, 220, 395]
-park_blue_min_frac: 0.05
-park_left_turn_s_east: 0.24
-park_right_turn_s_east: 0.66
-park_left_turn_after_blue: 0.10
-park_bay_spacing: 0.42
-park_pivot_v: 0.068
-park_pivot_w: 0.36
-park_entry_dist: 0.46
+# Local frame at entry to the parking straight, +x along lane, +y toward bays.
+park_blue_roi: [0, 185, 210, 395]
+park_blue_min_frac: 0.025
+park_first_m: 0.40
+park_bay_spacing: 0.54
+park_depth_m: 0.79
+park_mouth_m: 0.43
+park_length_m: 0.68
+park_line_m: 0.021
+park_margin_m: 0.025
+park_pivot_v: 0.055
+park_pivot_w: 0.32
 park_front_stop_m: 0.24
 park_pause_s: 2.30
 park_reverse_v: -0.085
-park_reverse_dist: 0.68
-park_reverse_k_yaw: 1.65
-
-# Stage 6: Inner hairpin & barrier gate (40 cm lane)
-gate_min_s_after_park: 2.15
-gate_lane_scale: 0.65
+rear_stop_m: 0.32
+# Two measured semicircles on AutoRace 2026, relative to the second bay.
+gate_turn_after_second_m: 1.34
+gate_radius_m: 0.465
+gate_line_after_turn_m: 1.28
+gate_lane_scale: 0.62
 gate_stopline_roi: [200, 320, 440, 430]
-gate_red_roi: [175, 225, 405, 355]
+gate_red_roi: [165, 145, 405, 355]
 gate_red_closed_px: 120
-gate_red_close_stop_px: 260
 gate_wait_timeout_s: 35.0
-
-# Stage 7: Second hairpin & finish line
-finish_min_s_after_gate: 2.10
-finish_roi: [160, 290, 480, 430]
-finish_roll_in_m: 0.28
-finish_fallback_east_m: 0.90
-
-# Logging
+finish_turn_after_line_m: 1.05
+finish_radius_m: 0.43
+finish_roi: [140, 247, 500, 430]
+finish_roll_in_m: 0.49
 image_log_period_s: 1.0

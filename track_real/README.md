@@ -1,28 +1,58 @@
-# Real-Track Controller (`track_real`) — AutoRace 2026 Robot 00
+# Робот 00 · AutoRace 2026
 
-Autonomous 7-station controller deployed on Orange Pi 5 (`~/bibika-00-a0b11d1/track_real/`).
+Ветка `fix/two-bays-wheel-clearance` основана на `real-track` (`1538c2b`). Для трассы НГУ 2026 с двумя парковочными местами. Новый код проверен в симуляторе. На физическом роботе сначала проверьте датчики, направление выбора места и торможение.
 
-## Files
-- `mission_full.py` — full 7-station state machine (traffic light, sprint & 5-stripe brake, speed bumps & zig-zag, lidar Follow-the-Gap slalom around 3 boxes, front-in parking + reverse exit, barrier gate stop/wait/pass via lidar + camera, finish line stop).
-- `params.yaml` — tuned parameters for all 7 stations, vision ROIs, lidar geometry, speeds, and logging.
-- `vision_track.py` — glare-proof road-corridor tracker, 5 stripes, green traffic light, blue parking bay, white stop-line, red gate bar, and checkered/green finish detectors.
-- `runtime_fast.py` — thin wrapper around `robocar_runtime.runtime.Runtime` raising speed limits (`max_v=0.35 m/s`, `max_w=0.42 rad/s`) while keeping all watchdogs and `Hold=4` safety checks intact.
+## Подготовка на Orange Pi
 
-## CLI Options (`mission_full.py`)
+Понадобятся существующие драйверы, ROS 2 Lyrical, Python 3 с OpenCV, NumPy и PyYAML. Команды создают отдельный каталог. Если стенд установлен в другой папке, исправьте BASE.
+
 ```bash
-# Full run waiting for green traffic light (240 s cap)
-bash ./run_full.sh --wait-light --max-time 240.0
-
-# Dry-run stationary check (no arming)
-bash ./run_full.sh --dry-run
-
-# Start from a specific stage
-bash ./run_full.sh --start-stage {sprint,bumps,slalom,to_parking,parking,gate,finish}
-
-# Stop after a specific stage
-bash ./run_full.sh --stop-after {stripes,boxes_detect,slalom,parking,gate,finish}
+(
+  set -e
+  BASE="$HOME/bibika-00-a0b11d1"
+  test -r "$BASE/bibika/inspect_ap.py"
+  test -r "$BASE/sensors/install/local_setup.bash"
+  git clone --single-branch -b fix/two-bays-wheel-clearance https://github.com/Sambuca72/Ros2_bibika_rover.git "$HOME/race-00-panel"
+  cd "$HOME/race-00-panel"
+  ln -s "$BASE/bibika" bibika
+  ln -s "$BASE/sensors" sensors
+  cd track_real
+  python3 -m unittest -q
+)
 ```
 
-## Notes
-- `run_full.sh` runs `mission_full.py` inside the isolated `unshare -Urnm` namespace with `ROS_DOMAIN_ID=23`.
-- Before running on the physical track: confirm stationary `Hold, Disarmed` and solid red `Safety` switch.
+Без интернета перенесите копию репозитория в новую папку `~/race-00-panel` и создайте те же две ссылки на плате. Не копируйте поверх действующей версии.
+
+## Панель управления
+
+С ноутбука запустите команду ниже, подставив адрес робота вместо ROBOT_IP. Терминал оставьте открытым.
+
+```bash
+ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 orangepi@ROBOT_IP 'cd ~/race-00-panel/track_real && exec python3 panel.py'
+```
+
+Откройте [панель робота](http://127.0.0.1:8765). На телефоне нужен собственный SSH-туннель с теми же портами. Панель слушает только loopback. На общей машине доступ к loopback имеют и другие локальные пользователи. Не публикуйте порт в локальную сеть. Проверка источника запроса и токен защищают от команд с посторонних страниц. Доступ к самому роботу даёт SSH.
+
+1. Один оператор остаётся у аварийного выключателя. Проверьте исходное состояние Hold, Disarmed и штатную блокировку Safety. Убедитесь, что другой контроллер не работает.
+2. **Проверка датчиков** выполняет `bash run_full.sh --dry-run`. Привод не включается. На парковочной прямой поставьте ось за 40 см до центра ближнего места, носом по дороге, места слева. Переставьте маркер и проверьте оба варианта. При занятом ближнем ожидается `bay=2`, при занятом дальнем — `bay=1`. В начале круга отсутствие парковки в кадре нормально.
+3. Для полного круга верните робота на старт. Освободите трассу, выполните штатную процедуру Safety и проверьте PreArm. Нажмите **Старт** и подтвердите готовность. Запускается `bash run_full.sh --wait-light`. На зелёном сигнале робот может сразу тронуться. Счётчик панели включает подготовку и ожидание.
+4. **Стоп** посылает SIGINT процессу заезда. Программа прекращает выдачу команд движения и запрашивает Hold и Disarmed. Убедитесь в физической остановке и подтверждении режима в журнале. При отсутствии подтверждения или обрыве связи используйте аварийный выключатель. Закрытие вкладки не останавливает робота. Повторное открытие показывает текущий заезд.
+5. После подтверждённой остановки панель закрывается через Ctrl+C в терминале.
+
+## Проверки по участкам
+
+Все команды выполняются из `~/race-00-panel/track_real`. Любая команда с `--start-stage`, кроме sprint, начинает движение без светофора. Не запускайте их одновременно с заездом из панели.
+
+| Задача | Команда |
+|---|---|
+| Проверить попадание ведущей оси в тормозную зону | `bash run_full.sh --wait-light --stop-after stripes` |
+| Остановиться внутри свободной клетки | `bash run_full.sh --start-stage parking --stop-after parking` |
+| Проверить также обратную дугу и возврат в полосу | `bash run_full.sh --start-stage parking --stop-after exit` |
+| Запустить от парковочной прямой до стоп-линии | `bash run_full.sh --start-stage parking --stop-after gate_stop` |
+| Полный круг с дополнительной записью ROS bag | `bash run_full.sh --wait-light --record` |
+
+После каждого заезда проверьте Hold, Disarmed и восстановите исходное положение вручную. Доступны также `--start-stage bumps|slalom|to_parking|exit|gate|finish`, `--stop-after boxes_detect|slalom|gate|finish`, `--skip-parking` и `--max-time`. По умолчанию лимит движения 240 с. Скрипт проверяет занятость устройств, берёт блокировку на каталог драйверов, запускает ROS в изолированном сетевом пространстве имён с доменом 23.
+
+В `runs/latest/` сохраняются параметры, кадры, `telemetry.csv`, с парковки — `navigation.csv` и синхронные образцы камеры и лидара `sample_*.npz`. При ошибке проверяйте `stop.txt`. Панель не включает полную запись bag. Если она нужна для зачёта, используйте команду с `--record` и проверьте свободное место. Данные заездов исключены из Git.
+
+[Причины промаха, настройки и границы проверки](RUN_NOTES.md)

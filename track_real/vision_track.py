@@ -41,16 +41,7 @@ def detect_blue_parking(bgr, cfg):
     """Detect bright blue parking bay paint on the left side of the road."""
     x0, y0, x1, y1 = cfg["park_blue_roi"]
     patch = bgr[y0:y1, x0:x1]
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    b = patch[:, :, 0].astype(np.int16)
-    r = patch[:, :, 2].astype(np.int16)
-    bm = (
-        (b - r >= 48)
-        & (b >= 115)
-        & (hsv[:, :, 0] >= 98)
-        & (hsv[:, :, 0] <= 125)
-        & (hsv[:, :, 1] >= 100)
-    )
+    bm = blue_mask(patch)
     frac = float(np.count_nonzero(bm)) / float(bm.size)
     return frac >= cfg["park_blue_min_frac"], frac
 
@@ -61,34 +52,58 @@ def blue_mask(patch):
     b = patch[:, :, 0].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
     bm = (
-        (b - r >= 18)
-        & (b >= 38)
-        & (hsv[:, :, 0] >= 79)
+        (b - r >= 28)
+        & (b >= 40)
+        & (hsv[:, :, 0] >= 78)
         & (hsv[:, :, 0] <= 134)
         & (hsv[:, :, 1] >= 65)
     )
     return cv2.morphologyEx(bm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
 
-def bay_ahead(bgr, cfg):
-    """Confirm blue parking bay directly ahead. Estimate lateral offset between its two edges."""
-    mask = blue_mask(bgr[185:416])
-    center = int(cfg["target_x"])
-    visible = float(mask[:, max(0, center - 95):min(640, center + 95)].mean()) > 0.062
-    offsets = []
-    for row in mask[::6]:
-        if not row[center]:
-            continue
-        left = np.flatnonzero(~row[:center].astype(bool))
-        right = np.flatnonzero(~row[center:].astype(bool))
-        if not left.size or not right.size:
-            continue
-        lo, hi = left[-1], center + right[0]
-        if 160 < hi - lo < 590:
-            offsets.append(((lo + hi) * 0.5 - center) * 0.52 / (hi - lo))
-    if len(offsets) < 4 or np.std(offsets) > 0.042:
-        return visible, None
-    return visible, float(np.median(offsets))
+def bay_guidance(bgr, cfg, bay):
+    """Offsets to the selected space, positive to camera right.
+
+    The divider is a narrow white run with *blue on both sides*. It is the
+    right edge of B1 and the left edge of B2. Never switch sides because the
+    optical axis crossed that run. Rows near the horizon can contain walls.
+    """
+    if bay not in (1, 2):
+        raise ValueError("Expected B1 or B2")
+    roi = bgr[225:421]
+    paint = blue_mask(roi)
+    white = cv2.inRange(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), np.array([0, 0, 132], np.uint8), np.array([179, 72, 255], np.uint8))
+    cx = cfg["target_x"]
+    sign = 1 if bay == 2 else -1
+    pitch = cfg["park_bay_spacing"]
+    half = (pitch - cfg["park_line_m"]) * 0.5
+    centers, dividers = [], []
+    for j in range(0, len(roi), 5):
+        row = paint[j]
+        span = 2 * half * (225 + j - cfg["horizon_y"]) / cfg["camera_height_m"]
+        cut = np.flatnonzero(np.diff(np.r_[0, row, 0])).reshape(-1, 2)
+        bands = [(int(a), int(b)) for a, b in cut if b - a >= 14]
+        for (lo, a), (b, hi) in zip(bands, bands[1:]):
+            if not (max(3, 0.017 * span) <= b - a <= 0.093 * span):
+                continue
+            if np.count_nonzero(white[j, a:b]) < 0.58 * (b - a):
+                continue
+            if min(a - lo, hi - b) < 0.07 * span:
+                continue
+            scale = (hi - b) if sign == 1 else (a - lo)
+            complete = hi < 636 if sign == 1 else lo > 4
+            if not complete or not 0.76 * span < scale < 1.26 * span:
+                scale = span
+            dividers.append(((a + b) / 2 - cx) * (2 * half / scale) + sign * pitch / 2)
+        for lo, hi in bands:
+            if 4 < lo < cx < hi < 636 and 0.72 * span < hi - lo < 1.28 * span:
+                centers.append(((lo + hi) / 2 - cx) * (2 * half / (hi - lo)))
+    present = np.count_nonzero(paint[:, int(cx)-90:int(cx)+90].sum(axis=1) >= 80) >= 14
+    divider = len(dividers) >= 4
+    samples = dividers if divider else centers
+    if len(samples) < 4 or np.std(samples) > 0.062:
+        return present, None, False
+    return present, float(np.median(samples)), divider
 
 
 def raised_bands(bgr):
@@ -116,13 +131,15 @@ def detect_white_stopline(bgr, cfg):
     patch = bgr[y0:y1, x0:x1]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     # Bright low-saturation white pixels
-    wm = (hsv[:, :, 2] >= 182) & (hsv[:, :, 1] <= 55)
+    floor = float(np.median(bgr[355:470:5, 220:420:5, 2]))
+    wm = (hsv[:, :, 2] >= max(125, min(182, floor+65))) & (hsv[:, :, 1] <= 65)
     # Require contiguous horizontal runs >= 75 px wide in at least 4 rows
     # (filters out thin vertical/diagonal lane borders on left/right edges)
-    row_counts = np.count_nonzero(wm, axis=1)
+    horizontal = cv2.morphologyEx(wm.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, 75), np.uint8))
+    row_counts = np.count_nonzero(horizontal, axis=1)
     wide_rows = int(np.count_nonzero(row_counts >= 75))
     frac = float(np.count_nonzero(wm)) / float(wm.size)
-    hit = wide_rows >= 4 and frac >= 0.04
+    hit = wide_rows >= 4 and 0.04 <= frac < .85
     return hit, frac, wide_rows
 
 
@@ -139,10 +156,10 @@ def detect_gate_bar(bgr, cfg):
     v = hsv[:, :, 2]
     rm = (
         ((h <= 12) | (h >= 166))
-        & (s >= 100)
-        & (v >= 85)
-        & (r - g >= 40)
-        & (r - b >= 40)
+        & (s >= 84)
+        & (v >= 50)
+        & (r - g >= 30)
+        & (r - b >= 30)
     )
     red_px = int(np.count_nonzero(rm))
     # Also check how widely spread horizontally across center the red bar is
@@ -158,7 +175,8 @@ def detect_finish_line(bgr, cfg):
     b = patch[:, :, 0].astype(np.int16)
     g = patch[:, :, 1].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
-    gm = (g - r >= 12) & (g >= 122) & (b >= 115) & (r <= 152)
+    gm = ((g - r >= 11) & (g >= 76) & (b >= 40) & (r <= 185)
+          & (abs(b-g) < 28) & (b-r >= 8))
     green_frac = float(np.count_nonzero(gm)) / float(gm.size)
 
     # 2) Checkered pattern: rows with >= 5 sharp horizontal brightness transitions (|diff| > 42)
@@ -168,8 +186,8 @@ def detect_finish_line(bgr, cfg):
     dx = np.abs(np.diff(smooth, axis=1))
     # Count strong edges spaced at least 12 px apart per row
     checker_rows = 0
-    for row in dx[::3]:
-        peaks = np.where(row > 26.0)[0]
+    for row in dx[::2]:
+        peaks = np.where(row > 20.0)[0]
         if peaks.size >= 4:
             # Count distinct clusters separated by >= 12 px
             clusters = 1 + int(np.count_nonzero(np.diff(peaks) >= 12))

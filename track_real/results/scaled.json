@@ -1,0 +1,184 @@
+{
+  "environment": "Gazebo, simulated AP services",
+  "odometry_factor": 0.82,
+  "trial": {
+    "score_estimate": 50,
+    "points_by_station": {
+      "traffic_light": 5,
+      "acceleration_and_braking": 6,
+      "bumps_and_zigzag": 8,
+      "construction": 9,
+      "parking": 9,
+      "barrier": 8,
+      "finish": 5
+    },
+    "full_lap": true,
+    "clean_lap": true,
+    "lap_seconds": 199.796,
+    "brake_seconds_from_first_line": 9.348,
+    "first_block": "right",
+    "occupied_bay": "left",
+    "seed": 1,
+    "events_sim_time": {
+      "green": 679.544,
+      "started": 680.801,
+      "first_line": 681.3,
+      "brake_stop_begin": 690.648,
+      "braked": 691.71,
+      "braked_in_time": 691.71,
+      "bump_1": 704.654,
+      "bump_2": 709.867,
+      "east_checkpoint": 710.062,
+      "zigzag_turn_1": 720.366,
+      "zigzag_turn_2": 727.117,
+      "zigzag_turn_3": 731.495,
+      "construction_entry": 736.301,
+      "passed_block_1": 741.571,
+      "passed_block_2": 746.995,
+      "passed_block_3": 752.494,
+      "parking_entry_forward": 795.847,
+      "parking_stop_begin": 800.649,
+      "parked": 802.696,
+      "parking_left_through_mouth": 807.285,
+      "parking_exit": 810.335,
+      "gate_stopped": 849.924,
+      "gate_open": 853.48,
+      "gate_passed": 860.555,
+      "last_hairpin": 866.179,
+      "finish": 879.34,
+      "finish_stop": 881.485
+    },
+    "collisions_estimated": [],
+    "lane_exit_samples": 0,
+    "zigzag_exit_samples": 0,
+    "zigzag_checkpoints": 3,
+    "terminated_by": null,
+    "method": "Gazebo world poses, two drive wheels and rear support checked against track meshes; contacts estimated from planar body and obstacle geometry"
+  },
+  "wheels": {
+    "model": {
+      "separation": 0.1938,
+      "tire": 0.022,
+      "rear": -0.168
+    },
+    "minimum_mm": 21.4,
+    "front_mm": 21.4,
+    "worst": {
+      "t": 55.593,
+      "stage": "BUMPS_ZIGZAG",
+      "wheel": "R",
+      "mm": 21.4,
+      "x": 0.9093,
+      "y": 1.605,
+      "axle": [
+        0.9724,
+        1.5174,
+        3.7658
+      ]
+    },
+    "contacts": [],
+    "drive_contacts": [],
+    "stages": {
+      "sprint": {
+        "L": 216.6,
+        "R": 216.6,
+        "caster": 324.5
+      },
+      "WAIT_LIGHT": {
+        "L": 216.6,
+        "R": 216.6,
+        "caster": 324.5
+      },
+      "GREEN_GO": {
+        "L": 216.6,
+        "R": 216.6,
+        "caster": 324.5
+      },
+      "SPRINT_STRIPES": {
+        "L": 195.9,
+        "R": 216.6,
+        "caster": 303.8
+      },
+      "STRIPES_HIT": {
+        "L": 195.9,
+        "R": 237.3,
+        "caster": 303.8
+      },
+      "BUMPS_ZIGZAG": {
+        "L": 121.3,
+        "R": 21.4,
+        "caster": 161.9
+      },
+      "SLALOM_BOXES": {
+        "L": 89.0,
+        "R": 115.8,
+        "caster": 162.5
+      },
+      "TO_PARKING": {
+        "L": 172.8,
+        "R": 206.1,
+        "caster": 232.6
+      },
+      "SEARCH": {
+        "L": 228.5,
+        "R": 206.1,
+        "caster": 306.7
+      },
+      "APPROACH": {
+        "L": 122.1,
+        "R": 206.0,
+        "caster": 235.5
+      },
+      "TURN_IN": {
+        "L": 156.7,
+        "R": 206.1,
+        "caster": 235.4
+      },
+      "ENTER": {
+        "L": 128.0,
+        "R": 163.4,
+        "caster": 237.0
+      },
+      "PARKED": {
+        "L": 128.0,
+        "R": 173.2,
+        "caster": 236.8
+      },
+      "REVERSE": {
+        "L": 123.7,
+        "R": 173.1,
+        "caster": 231.5
+      },
+      "TURN_OUT": {
+        "L": 139.8,
+        "R": 214.3,
+        "caster": 235.3
+      },
+      "REJOIN": {
+        "L": 139.8,
+        "R": 214.3,
+        "caster": 231.3
+      },
+      "GATE": {
+        "L": 79.3,
+        "R": 103.3,
+        "caster": 226.9
+      },
+      "WAIT_GATE": {
+        "L": 79.2,
+        "R": 104.2,
+        "caster": 228.1
+      },
+      "FINISH": {
+        "L": 70.7,
+        "R": 104.2,
+        "caster": 177.3
+      },
+      "DONE": {
+        "L": 247.4,
+        "R": 185.8,
+        "caster": 291.4
+      }
+    }
+  }
+}
