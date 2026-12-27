@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Робот по имени Вась · Управление</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background: #f3f5f8;
+  --paper: #fff;
+  --ink: #142033;
+  --muted: #596779;
+  --line: #e1e6ec;
+  --soft: #eef2f7;
+  --blue: #155bd7;
+  --green: #127650;
+  --red: #ba2124;
+  --warning: #fff0ef;
+  --pad: clamp(18px, 4vw, 32px);
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #101215;
+    --paper: #1c1f24;
+    --ink: #f2f4f7;
+    --muted: #adb8c7;
+    --line: #333942;
+    --soft: #2b3038;
+    --blue: #80afff;
+    --green: #67d6a3;
+    --red: #ff9d96;
+    --warning: #412327;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--background); color: var(--ink); }
+main { width: min(880px, 100%); margin: 0 auto; padding: 0 16px max(24px, env(safe-area-inset-bottom)); }
+h1, h2, p { margin: 0; }
+h1 { font-size: 23px; letter-spacing: -.65px; }
+h2 { font-size: 19px; letter-spacing: -.35px; }
+svg { width: 21px; height: 21px; flex: none; }
+header, .row, button, #connection, label { display: flex; align-items: center; gap: 10px; }
+header, .row { justify-content: space-between; }
+header { padding: clamp(19px, 4.5vw, 36px) 2px; }
+#brand { width: 34px; height: 34px; }
+#connection { color: var(--muted); font-size: 14px; font-weight: 550; gap: 8px; }
+#connection::before { content: ""; width: 9px; height: 9px; background: currentColor; border-radius: 50%; }
+#connection.online { color: var(--green); }
+#connection.offline { color: var(--red); }
+section, dialog {
+  background: var(--paper); border-radius: 22px; border: 1px solid var(--line);
+  box-shadow: 0 2px 5px #12213705; color: inherit;
+}
+#controls { padding: var(--pad); }
+#controls.active { position: sticky; top: 6px; z-index: 1; }
+#status { align-items: start; gap: 16px; }
+#name { color: var(--muted); font-size: 15px; font-weight: 500; }
+#stage { font-size: clamp(23px, 4vw, 34px); font-weight: 650; line-height: 1.18; letter-spacing: -.03em; margin-top: 5px; overflow-wrap: anywhere; }
+#clock { text-align: right; color: var(--muted); font-size: 15px; }
+#time { display: block; color: var(--ink); font-size: clamp(25px, 4.5vw, 36px); line-height: 1.16; margin-top: 4px; font-variant-numeric: tabular-nums; font-weight: 550; letter-spacing: -.035em; }
+#buttons, .confirmActions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#buttons, #stop { margin-top: 26px; }
+button {
+  min-height: 56px; border: 0; border-radius: 14px; font: inherit; font-weight: 600; font-size: 17px;
+  background: var(--soft); color: var(--ink); cursor: pointer; justify-content: center; padding: 10px 12px;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.primary { background: #145ed7; color: #fff; }
+#stop { background: #cf2828; width: 100%; font-size: 20px; color: #fff; }
+button:disabled { cursor: default; opacity: .5; }
+button:enabled:active { filter: brightness(.86); }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+#hint, #notice, footer { color: var(--muted); font-size: 15px; line-height: 1.4; }
+#hint, #notice { margin-top: 15px; }
+#notice { overflow-wrap: anywhere; max-height: 18vh; overflow-y: auto; }
+#notice.error { color: var(--red); background: var(--warning); padding: 12px 14px; border-radius: 12px; }
+#journal { margin-top: 18px; }
+#journal .row { padding: 16px var(--pad); border-bottom: 1px solid var(--line); }
+#down { font-size: 14px; min-height: 30px; background: transparent; color: var(--blue); padding: 0 2px; }
+#log, #empty { height: clamp(220px, 32vh, 390px); padding: 18px var(--pad); }
+#log {
+  margin: 0; font: 14px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; tab-size: 2;
+}
+#empty { display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--muted); text-align: center; }
+#empty svg { width: 36px; height: 36px; }
+footer { margin: 16px 3px; font-size: 14px; }
+dialog { width: min(440px, calc(100% - 28px)); padding: 26px; box-shadow: 0 14px 60px #0003; }
+dialog::backdrop { background: #0b15295c; }
+dialog h2 { font-size: 24px; letter-spacing: -.5px; }
+dialog p { margin-top: 10px; color: var(--muted); }
+label { align-items: start; gap: 12px; padding: 21px 0 24px; cursor: pointer; font-weight: 550; }
+input { width: 23px; height: 23px; flex: none; margin: 0; accent-color: #145ed7; }
+.confirmActions { grid-template-columns: 1fr 1.5fr; }
+.confirmActions button { font-size: 16px; min-height: 50px; }
+@media (max-width: 550px) {
+  main { padding-inline: 12px; }
+  #buttons { grid-template-columns: 1fr; gap: 10px; margin-top: 21px; }
+  #stop { margin-top: 20px; }
+  #journal { margin-top: 12px; }
+  #name, #clock, #hint, #notice { font-size: 14px; }
+  footer { font-size: 13px; }
+  #log { font-size: 13px; }
+  dialog { padding: 20px; }
+}
+@media (max-height: 480px) {
+  #controls.active { padding-block: 12px; }
+  #controls.active #hint { display: none; }
+  #stop, #notice { margin-top: 10px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="row">
+      <svg id="brand" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+        <rect x="7.5" y="5" width="21" height="26" rx="7"/>
+        <path d="M3 12v9m30-9v9M14 11h8" stroke-linecap="round"/>
+        <circle cx="18" cy="21" r="4" stroke="var(--blue)"/>
+      </svg>
+      <h1>Робот по имени Вась</h1>
+    </div>
+    <span id="connection" role="status">Подключение</span>
+  </header>
+  <section id="controls" aria-labelledby="name">
+    <div class="row" id="status">
+      <div aria-live="polite">
+        <h2 id="name">Состояние робота</h2>
+        <p id="stage">Получаем данные…</p>
+      </div>
+      <div id="clock">Время<time id="time">—</time></div>
+    </div>
+    <div id="buttons">
+      <button class="primary" id="start" disabled>
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4.7a1.7 1.7 0 0 1 2.6-1.4l11.1 7.3a1.7 1.7 0 0 1 0 2.8L8.6 20.7A1.7 1.7 0 0 1 6 19.3Z"/></svg>
+        Старт
+      </button>
+      <button id="check" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+        Проверка датчиков
+      </button>
+      <button id="teleopStart">
+        🎮 Ручной режим (↑↓←→)
+      </button>
+    </div>
+    <div id="teleopPad" hidden style="margin-top:12px;text-align:center;">
+      <p style="margin:0 0 8px;font-size:13px;opacity:.8;">Управление: стрелочки / WASD (Пробел — стоп)</p>
+      <div style="display:inline-grid;grid-template-columns:repeat(3,64px);gap:6px;">
+        <div></div>
+        <button id="tUp" type="button" style="height:52px;font-size:20px;">↑</button>
+        <div></div>
+        <button id="tLeft" type="button" style="height:52px;font-size:20px;">←</button>
+        <button id="tDown" type="button" style="height:52px;font-size:20px;">↓</button>
+        <button id="tRight" type="button" style="height:52px;font-size:20px;">→</button>
+      </div>
+    </div>
+    <button id="stop" hidden>
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/></svg>
+      Стоп
+    </button>
+    <p id="notice" role="alert" hidden></p>
+    <p id="hint">Заезд начнётся после зелёного сигнала. Проверка датчиков проходит без движения.</p>
+  </section>
+  <section id="camSection" style="padding:14px;text-align:center;">
+    <div class="row" style="margin-bottom:8px;">
+      <h2 style="margin:0;">Камера робота</h2>
+      <span id="camState" style="font-size:12px;opacity:.7;">ожидание…</span>
+    </div>
+    <img id="camImg" alt="Камера робота" style="width:100%;max-width:480px;border-radius:10px;background:#111;display:none;" />
+  </section>
+  <section id="journal" aria-labelledby="logTitle">
+    <div class="row">
+      <h2 id="logTitle">Журнал</h2>
+      <button id="down" hidden>К последней записи ↓</button>
+    </div>
+    <div id="empty">
+      <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8" aria-hidden="true">
+        <rect x="5" y="4" width="26" height="28" rx="6"/>
+        <path d="M12 12h12m-12 6h12m-12 6h6"/>
+      </svg>
+      Записей пока нет
+    </div>
+    <pre id="log" aria-label="Последние записи" tabindex="0" hidden></pre>
+  </section>
+  <footer>«Стоп» отправляет программную команду. Если связь пропала, остановите робота физически.</footer>
+  <noscript>Для управления роботом включите JavaScript.</noscript>
+</main>
+<dialog id="dialog" aria-labelledby="confirmTitle">
+  <h2 id="confirmTitle">Начать заезд?</h2>
+  <p>После подтверждения робот будет ждать зелёного сигнала. Если зелёный уже горит, робот может сразу тронуться.</p>
+  <label><input type="checkbox" id="confirmed" autocomplete="off">Трасса свободна, я рядом с роботом</label>
+  <div class="confirmActions">
+    <button id="cancel" autofocus>Отмена</button>
+    <button class="primary" id="go" disabled>Начать заезд</button>
+  </div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const dialog = $('dialog'), log = $('log');
+const active = state => ['starting', 'running', 'stopping'].includes(state);
+const states = {
+  idle: 'Готов к старту', starting: 'Запуск…', running: 'Выполняется',
+  stopping: 'Остановка…', finished: 'Завершено', error: 'Ошибка запуска'
+};
+let statusData = null, online = null, pending = '', fault = '', uncertain = false;
+let revision = 0, reading = false;
+
+function displayTime(value) {
+  const seconds = Math.floor(value);
+  return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+function atBottom() {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 16;
+}
+function showLog(lines) {
+  const text = lines.join('\n');
+  if (text === log.textContent) return;
+  const follow = log.hidden || atBottom();
+  $('empty').hidden = Boolean(text);
+  log.hidden = !text;
+  log.textContent = text;
+  if (follow) log.scrollTop = log.scrollHeight;
+  $('down').hidden = !text || atBottom();
+}
+log.addEventListener('scroll', () => { $('down').hidden = atBottom(); });
+$('down').onclick = () => { log.scrollTop = log.scrollHeight; };
+
+function label(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+
+function render() {
+  const data = statusData;
+  const busy = Boolean(pending || uncertain || active(data?.state));
+  const canStart = online && data?.ready && !busy;
+  const checking = pending === 'check' || (pending !== 'start' && data?.mode === 'check');
+  label('connection', online ? 'На связи' : 'Нет связи');
+  $('connection').className = online ? 'online' : 'offline';
+  $('start').disabled = $('check').disabled = !canStart;
+  if (!canStart && dialog.open) dialog.close();
+  $('controls').classList.toggle('active', busy);
+  $('buttons').hidden = busy;
+  $('stop').hidden = !busy;
+  $('stop').disabled = pending === 'stop' || !data?.token;
+  $('time').textContent = !data ? '—' : displayTime(pending && pending !== 'stop' ? 0 : data.elapsed);
+  const showMode = busy || (data?.mode && data.state !== 'idle');
+  label('name', showMode ? (checking ? 'Проверка датчиков' : 'Заезд') : 'Состояние робота');
+  let stage;
+  if (!online) {
+    stage = 'Состояние неизвестно';
+  } else if (pending) {
+    stage = pending === 'stop' ? 'Запрашиваем остановку…' : 'Запуск…';
+  } else if (data.state === 'idle') {
+    stage = data.ready ? states.idle : 'Запуск недоступен';
+  } else {
+    stage = data.state === 'stopping' ? states.stopping : data.stage || states[data.state];
+  }
+  label('stage', stage);
+  const warning = online ? [fault, !pending && data.message].filter(Boolean).join(' ') : busy
+    ? 'Связь потеряна. Остановите робота физически. Программная остановка может не сработать.'
+    : 'Нет ответа от панели. Проверьте соединение. Повторяем подключение автоматически.';
+  $('notice').hidden = !warning;
+  label('notice', warning);
+  $('notice').classList.toggle('error', !online || Boolean(fault) || ['error', 'stopping'].includes(data?.state));
+  $('hint').hidden = !online;
+  $('hint').textContent = !busy
+    ? 'Заезд начнётся после зелёного сигнала. Проверка датчиков проходит без движения.'
+    : checking ? 'Датчики проверяются без движения.' : 'Оставайтесь рядом с роботом до полной остановки.';
+  if (data) showLog(data.lines);
+}
+
+async function request(action, payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), action === 'status' ? 2200 : 4000);
+  const options = { cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: controller.signal };
+  if (payload) {
+    options.method = 'POST';
+    options.headers = { 'Content-Type': 'application/json', 'X-Panel-Token': statusData.token };
+    options.body = JSON.stringify(payload);
+  }
+  try {
+    const response = await fetch('/api/' + action, options);
+    const data = await response.json();
+    if (!response.ok) {
+      if (payload && typeof data?.error === 'string') return { error: data.error };
+      throw new Error('Нет статуса');
+    }
+    if (!data || !Object.hasOwn(states, data.state) || typeof data.token !== 'string' || !data.token
+        || typeof data.ready !== 'boolean' || !Number.isFinite(data.elapsed) || data.elapsed < 0
+        || !Array.isArray(data.lines)) throw new Error('Некорректный статус');
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refresh() {
+  if (reading || pending) return;
+  reading = true;
+  const current = revision;
+  try {
+    const data = await request('status');
+    if (current !== revision) return;
+    if (data.state !== statusData?.state || data.mode !== statusData?.mode) fault = '';
+    statusData = data;
+    uncertain = false;
+    online = true;
+  } catch {
+    if (current !== revision) return;
+    online = false;
+  } finally {
+    reading = false;
+  }
+  render();
+}
+
+async function command(action) {
+  if (action === 'stop') {
+    if (!statusData?.token || pending === 'stop') return;
+  } else if (!online || !statusData?.ready || pending || uncertain || active(statusData.state)) return;
+  const current = ++revision;
+  pending = action;
+  fault = '';
+  uncertain = true;
+  render();
+  try {
+    let data = await request(action, action === 'start' ? { confirmed: true } : {});
+    if (current !== revision) return;
+    if ('error' in data && action !== 'stop') {
+      const fresh = await request('status').catch(() => null);
+      if (fresh && !('error' in fresh)) {
+        statusData = fresh;
+        data = await request(action, action === 'start' ? { confirmed: true } : {});
+      }
+    }
+    if (current !== revision) return;
+    if ('error' in data) {
+      fault = data.error || 'Команда отклонена.';
+      uncertain = action === 'stop';
+    } else {
+      statusData = data;
+      online = true;
+      uncertain = false;
+    }
+  } catch {
+    if (current !== revision) return;
+    online = false;
+  }
+  pending = '';
+  render();
+  if (fault || !online) refresh();
+}
+
+$('start').onclick = () => command('start');
+$('cancel').onclick = () => dialog.close();
+$('go').onclick = () => command('start');
+$('check').onclick = () => command('check');
+$('stop').onclick = () => command('stop');
+$('teleopStart').onclick = () => command('teleop/start');
+
+const keys = new Set();
+let teleopTimer = null;
+let teleopInFlight = false;
+let teleopQueued = null;
+function teleopVec() {
+  let v = 0, w = 0;
+  if (keys.has('ArrowUp') || keys.has('KeyW')) v += 0.18;
+  if (keys.has('ArrowDown') || keys.has('KeyS')) v -= 0.15;
+  const spin = (v === 0) ? 0.78 : 0.45;
+  if (keys.has('ArrowLeft') || keys.has('KeyA')) w += spin;
+  if (keys.has('ArrowRight') || keys.has('KeyD')) w -= spin;
+  return { v, w };
+}
+function sendTeleop(v, w) {
+  if (!statusData?.token || statusData.mode !== 'teleop' || statusData.state !== 'running') return;
+  if (teleopInFlight) { teleopQueued = { v, w }; return; }
+  teleopInFlight = true;
+  fetch('/api/teleop/cmd', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Panel-Token': statusData.token },
+    body: JSON.stringify({ v, w }),
+  }).catch(() => {}).finally(() => {
+    teleopInFlight = false;
+    if (teleopQueued) {
+      const next = teleopQueued;
+      teleopQueued = null;
+      sendTeleop(next.v, next.w);
+    }
+  });
+}
+function updateTeleopLoop(triggerNow = false) {
+  const isTeleop = statusData?.mode === 'teleop' && statusData?.state === 'running';
+  $('teleopPad').hidden = !isTeleop;
+  $('teleopStart').disabled = !online || !statusData?.ready || pending || uncertain || active(statusData?.state);
+  if (isTeleop && keys.size > 0) {
+    if (triggerNow) {
+      const { v, w } = teleopVec();
+      sendTeleop(v, w);
+    }
+    if (!teleopTimer) teleopTimer = setInterval(() => {
+      const vec = teleopVec();
+      sendTeleop(vec.v, vec.w);
+    }, 220);
+  } else if (teleopTimer) {
+    clearInterval(teleopTimer);
+    teleopTimer = null;
+    if (isTeleop) sendTeleop(0, 0);
+  }
+}
+const _origRender = render;
+render = function() { _origRender(); updateTeleopLoop(false); };
+
+window.addEventListener('keydown', e => {
+  if (statusData?.mode !== 'teleop' || statusData?.state !== 'running') return;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  if (e.code === 'Space') { keys.clear(); sendTeleop(0, 0); updateTeleopLoop(false); return; }
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','KeyW','KeyA','KeyS','KeyD'].includes(e.code)) {
+    keys.add(e.code); updateTeleopLoop(true);
+  }
+});
+window.addEventListener('keyup', e => {
+  if (keys.delete(e.code)) updateTeleopLoop(true);
+});
+window.addEventListener('blur', () => { keys.clear(); updateTeleopLoop(false); });
+[['tUp','ArrowUp'],['tDown','ArrowDown'],['tLeft','ArrowLeft'],['tRight','ArrowRight']].forEach(([id, code]) => {
+  const el = $(id);
+  const down = e => { e.preventDefault(); keys.add(code); updateTeleopLoop(true); };
+  const up = e => { e.preventDefault(); keys.delete(code); updateTeleopLoop(true); };
+  el.addEventListener('pointerdown', down);
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointerleave', up);
+  el.addEventListener('pointercancel', up);
+});
+
+refresh();
+setInterval(refresh, 800);
+
+let camBusy = false;
+function refreshCam() {
+  if (!online || camBusy) return;
+  const activeRun = active(statusData?.state);
+  if (!activeRun && $('camImg').style.display === 'none') return;
+  camBusy = true;
+  const img = new Image();
+  img.onload = () => {
+    $('camImg').src = img.src;
+    $('camImg').style.display = 'inline-block';
+    $('camState').textContent = statusData?.mode === 'teleop' ? 'прямой эфир (ручной)' : 'кадр заезда';
+    camBusy = false;
+  };
+  img.onerror = () => { camBusy = false; };
+  img.src = '/api/camera?t=' + Date.now();
+}
+setInterval(refreshCam, 350);
+</script>
+</body>
+</html>
